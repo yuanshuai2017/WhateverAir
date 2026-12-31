@@ -1,4 +1,6 @@
 """Targeted mutation verification for Intel BE200 Bluetooth loader."""
+from concurrent.futures import ThreadPoolExecutor
+import os
 import shutil
 import subprocess
 import sys
@@ -36,18 +38,15 @@ MUTATIONS = [
 ]
 
 
-def main():
-    work = Path(sys.argv[1])
-    iml, op, ddc = sys.argv[2], sys.argv[3], sys.argv[4]
-    src = (ROOT / "bt/vendors/intel/be200.hpp").read_text()
-    mut_root = work / "bt-intel-mut"
-    for name, old, new in MUTATIONS:
-        require(old in src, f"Mutation pattern missing: {name}")
-        case = mut_root / name
-        hdr = case / "bt/vendors/intel/be200.hpp"
-        hdr.parent.mkdir(parents=True, exist_ok=True)
-        hdr.write_text(src.replace(old, new, 1))
-        exe = case / "controller"
+def run_one(mut_root, src, iml, op, ddc, case_spec):
+    name, old, new = case_spec
+    require(old in src, f"Mutation pattern missing: {name}")
+    case = mut_root / name
+    hdr = case / "bt/vendors/intel/be200.hpp"
+    hdr.parent.mkdir(parents=True, exist_ok=True)
+    hdr.write_text(src.replace(old, new, 1))
+    exe = case / "controller"
+    try:
         comp = subprocess.run(
             ["xcrun", "clang++", "-std=c++17", *WARN, *SAN, "-I", str(case), "-I", str(ROOT),
              str(ROOT / "tests/bt/vendors/intel/controller.cpp"), "-o", str(exe)],
@@ -56,7 +55,20 @@ def main():
         require(comp.returncode == 0, f"Mutation {name} failed to compile:\n{comp.stderr}")
         res = subprocess.run([str(exe), iml, op, ddc], capture_output=True, text=True)
         require(res.returncode != 0, f"Mutation SURVIVED: {name}")
-        shutil.rmtree(case)
+    finally:
+        shutil.rmtree(case, ignore_errors=True)
+
+
+def main():
+    work = Path(sys.argv[1])
+    iml, op, ddc = sys.argv[2], sys.argv[3], sys.argv[4]
+    src = (ROOT / "bt/vendors/intel/be200.hpp").read_text()
+    mut_root = work / "bt-intel-mut"
+    workers = min(len(MUTATIONS), max(1, os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_one, mut_root, src, iml, op, ddc, spec) for spec in MUTATIONS]
+        for fut in futures:
+            fut.result()
     print(f"All {len(MUTATIONS)}/{len(MUTATIONS)} Intel Bluetooth mutations KILLED")
 
 

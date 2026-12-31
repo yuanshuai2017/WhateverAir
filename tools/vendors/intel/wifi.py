@@ -1,6 +1,8 @@
 """Build WhateverAir-Intel-macOS26.kext (BE200 / 8086:272b) and verify ABI, firmware, and dependencies."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import mmap
+import os
 import plistlib
 import re
 import subprocess
@@ -138,6 +140,15 @@ def security(work):
     return rust(work, "wifi/bridge/security.rs", symbols)
 
 
+def _parallel(tasks):
+    workers = max(1, os.cpu_count() or 1)
+    if len(tasks) <= 1 or workers == 1:
+        return [fn() for fn in tasks]
+    with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+        futures = [pool.submit(fn) for fn in tasks]
+        return [f.result() for f in futures]
+
+
 def module(work, fingerprint, objects, folder, extra_flags):
     from tools.analysis import hostap
 
@@ -164,14 +175,15 @@ def module(work, fingerprint, objects, folder, extra_flags):
         "wifi/frontends/apple/tahoe/console.cpp",
         "wifi/frontends/apple/tahoe/engine.cpp",
     ]
-    objects.append(hostap.compile_object(work, folder, flags))
     private = tahoe.prepare(work, True, "-DWA_AWDL" in extra_flags)
-    obj = work / "native.o"
-    run("xcrun", "clang++", *private, *flags, *cxx, "-c",
-        "wifi/frontends/apple/tahoe/native.cpp", "-o", obj)
-    objects.append(obj)
-    for src in ("wifi/targets/intel/module.c", "wifi/platform/darwin/pci.cpp",
-                "wifi/platform/darwin/transfer.cpp", *sources):
+
+    def compile_native():
+        obj = work / "native.o"
+        run("xcrun", "clang++", *private, *flags, *cxx, "-c",
+            "wifi/frontends/apple/tahoe/native.cpp", "-o", obj)
+        return obj
+
+    def compile_source(src):
         obj = work / (Path(src).name + ".o")
         cpp = src.endswith(".cpp")
         extra = []
@@ -184,7 +196,16 @@ def module(work, fingerprint, objects, folder, extra_flags):
             extra = ["-Wno-deprecated-declarations", f'-DWA_INPUT="{fingerprint}"']
         run("xcrun", "clang++" if cpp else "clang", *flags, *(cxx if cpp else ["-std=c11"]),
             *extra, "-c", src, "-o", obj)
-        objects.append(obj)
+        return obj
+
+    all_srcs = ("wifi/targets/intel/module.c", "wifi/platform/darwin/pci.cpp",
+                "wifi/platform/darwin/transfer.cpp", *sources)
+    compiled = _parallel([
+        lambda: hostap.compile_object(work, folder, flags),
+        compile_native,
+        *[lambda s=src: compile_source(s) for src in all_srcs],
+    ])
+    objects.extend(compiled)
     bundle = work / BUNDLE
     binary = bundle / EXEC
     binary.parent.mkdir(parents=True)
@@ -307,26 +328,30 @@ def build(work, key, debug, local):
         require(len(abi["slots"]) == 6 and abi["compiled_slots"] == 2162 and len(abi["sizes"]) == 38,
                 "Tahoe check count changed")
     ucode, pnvm, _ = firmware_inputs()
-    image_obj = data_object(work, ucode, pnvm)
-    fw_rust = rust(work, "wifi/vendors/intel/bz/abi/firmware.rs", core=False)
+    # Wave 1: assemble firmware blob, compile standalone Rust firmware FFI, and build control.rs
+    # (which produces libwhateverair_core.rlib once cleanly before parallel Rust crates).
+    image_obj, fw_rust, control_obj, (folder, hashes) = _parallel([
+        lambda: data_object(work, ucode, pnvm),
+        lambda: rust(work, "wifi/vendors/intel/bz/abi/firmware.rs", core=False),
+        lambda: rust(work, "wifi/bridge/control.rs"),
+        lambda: hostap.prepare(work),
+    ])
     probe_audit.check_ir((work / "firmware.ll").read_text(),
                          {"wa_bz_parse_ucode", "wa_bz_select_pnvm"})
     mem = {"___bzero", "_memcmp", "_memcpy", "_memset"}
-    objects = [
-        image_obj,
-        fw_rust,
-        rust(work, "wifi/bridge/control.rs"),
-        rust(work, "wifi/bridge/wifi.rs", mem, cfg=("--cfg", "wa_ba_probe") if debug else ()),
-        rust(work, "wifi/bridge/discovery.rs", mem, cfg=("--cfg", "wa_event_probe") if debug else ()),
-        *(rust(work, "wifi/frontends/apple/tahoe/abi/" + src + ".rs", mem)
-          for src in ("join", "scan_plan", "tahoe")),
-        security(work),
-    ]
+    # Wave 2: compile remaining independent kernel Rust objects in parallel, preserving exact link order.
+    rest_rust = _parallel([
+        lambda: rust(work, "wifi/bridge/wifi.rs", mem, cfg=("--cfg", "wa_ba_probe") if debug else ()),
+        lambda: rust(work, "wifi/bridge/discovery.rs", mem, cfg=("--cfg", "wa_event_probe") if debug else ()),
+        *[lambda s=src: rust(work, "wifi/frontends/apple/tahoe/abi/" + s + ".rs", mem)
+          for src in ("join", "scan_plan", "tahoe")],
+        lambda: security(work),
+    ])
+    objects = [image_obj, fw_rust, control_obj, *rest_rust]
     probe_audit.check_ir((work / "tahoe.ll").read_text(),
                          {"wa_tahoe_result", "wa_tahoe_status", "wa_tahoe_request"})
     require(set(output("nm", "-ju", work / "tahoe.o").splitlines()) <= {"_memcmp", "_memcpy"},
             "Tahoe scan encoder introduced additional dependencies")
-    folder, hashes = hostap.prepare(work)
     bundle = module(work, key, objects, folder, extra)
     binary = (bundle / EXEC).read_bytes()
     for marker in (
