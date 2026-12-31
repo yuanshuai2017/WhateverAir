@@ -7,6 +7,9 @@
 #include "vendors/intel/bz/mld.hpp"
 #include "vendors/intel/bz/scan.hpp"
 #include "vendors/intel/bz/transport.hpp"
+#ifdef WA_AWDL
+#include "vendors/intel/bz/awdl.hpp"
+#endif
 
 namespace wa::intel::be200 {
 
@@ -18,7 +21,11 @@ struct PnvmChunks {
 };
 
 // Connects Intel BE200 c110 hardware components to WhateverAir's shared Coordinator/Client state machines.
-class Machine final : private RadioBackend {
+class Machine final : private RadioBackend
+#ifdef WA_AWDL
+    , private DiscoveryPort
+#endif
+{
     Pci &pci;
     RadioState &card;
     const DeviceClock &watch;
@@ -31,6 +38,15 @@ class Machine final : private RadioBackend {
     bz::MldController mld;
     bz::UmacScanner scanner;
     bz::Gp2RxClock rxClock{};
+#ifdef WA_AWDL
+    bz::TxQueue directTxQueue;
+    bz::AwdlController awdl;
+    VisitRequest directVisit{};
+    uint64_t stopUs = 0;
+    ChannelSpec visitTuned{};
+    bool visitReturning = false;
+    bool visitRestored = false;
+#endif
 
     PnvmChunks pnvmChunks{};
     ChannelSpec scanHome{};
@@ -48,12 +64,56 @@ class Machine final : private RadioBackend {
     bool contention(const Wmm &params) override;
     bool install(bool group, uint8_t slot, const uint8_t *key) override;
     Offer send(Ticket t, uint64_t now, ChannelSpec ch, const uint8_t *bytes, unsigned n) override;
-    bool empty() const override { return txQueue.empty(); }
+    bool empty() const override {
+#ifdef WA_AWDL
+        return txQueue.empty() && directTxQueue.empty();
+#else
+        return txQueue.empty();
+#endif
+    }
     bool clear() override;
     bool changeAddress(const MacAddress &previous, const MacAddress &next) override;
+    uint64_t nextPollUs() const override {
+#ifdef WA_AWDL
+        if (directVisit.id && !visitRestored && directTxQueue.empty() &&
+            (!visitTuned.primary || visitReturning)) {
+            return 0;
+        }
+#endif
+        return UINT64_MAX;
+    }
     bool poll(uint64_t now) override;
+    bool progress(uint64_t now) override;
     Submission startScan(const ScanWork &work) override;
     bool cancelScan(uint64_t id) override;
+
+#ifdef WA_AWDL
+    // DiscoveryPort / VisitPort / DirectPort overrides (BE200 virtual BSS_STA AWDL).
+    bool permits(ChannelSpec ch, bool shared = false) const override {
+        return card.region.permits(ch) && ch.widthMHz <= 80 &&
+               (!shared || ch == session.station().home());
+    }
+    bool stillListening(uint64_t id, ChannelSpec ch) const override {
+        return id && directVisit.id == id && !visitRestored && !scanner.isRunning() &&
+               visitTuned == ch;
+    }
+    bool acceptsVisit(ChannelSpec home, const VisitPlan &plan, bool consecutive) const override;
+    SettingResult identity(const MacAddress &local, bool on) override;
+    Submission begin(const VisitRequest &request) override;
+    bool recall(uint64_t id) override;
+    void closed(uint64_t id) override;
+    PeerReply bindPeer(const PeerIdentity &peer) override;
+    PeerReply releasePeer(const PeerIdentity &peer) override;
+    bool peerReady(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) const override;
+    PeerReply preparePeer(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) override;
+    Setting directAgreement(const Agreement &a, bool enable) override {
+        return awdl.agreement(a, enable);
+    }
+    Offer transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
+                         const uint8_t *bytes, unsigned n) override;
+    bool progressVisit(uint64_t now);
+    bool finishVisit();
+#endif
 
 public:
     Coordinator session;
@@ -70,7 +130,15 @@ public:
           pnvm(allocator),
           mld(device, cmdRing),
           scanner(device, cmdRing),
-          session(*this, core, counters, radio, host, auth) {}
+#ifdef WA_AWDL
+          directTxQueue(allocator, bz::awdl_id::txQueueId),
+          awdl(device, cmdRing),
+#endif
+          session(*this, core, counters, radio, host, auth
+#ifdef WA_AWDL
+                  , *this
+#endif
+          ) {}
 
     Machine(const Machine &) = delete;
     Machine &operator=(const Machine &) = delete;
@@ -86,6 +154,10 @@ public:
     const bz::PnvmLoader &pnvmState() const { return pnvm; }
     const bz::MldController &mldState() const { return mld; }
     const bz::UmacScanner &scanState() const { return scanner; }
+#ifdef WA_AWDL
+    uint64_t directTxQueueDma() const { return directTxQueue.dmaAddr(); }
+    const bz::AwdlController &awdlState() const { return awdl; }
+#endif
 };
 
 } // namespace wa::intel::be200
