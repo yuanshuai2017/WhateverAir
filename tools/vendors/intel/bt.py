@@ -22,7 +22,6 @@ NOTICE_TITLE = "Intel Bluetooth Firmware (linux-firmware)"
 NOTICE_FILE = "Intel-BT-NOTICE.txt"
 LIBS = {
     "com.apple.iokit.IOUSBHostFamily": "1.2",
-    "com.apple.kpi.bsd": "25.0.0",
     "com.apple.kpi.iokit": "25.0.0",
     "com.apple.kpi.libkern": "25.0.0",
     "com.apple.kpi.mach": "25.0.0",
