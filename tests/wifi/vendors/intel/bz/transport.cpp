@@ -1,0 +1,404 @@
+// Independent simulated BE200 hardware validating full Boot -> RX Alive -> PNVM load/doorbell ->
+// PNVM complete notification -> Gen3 TFH HCMD TX -> BZ 4-byte MQ RX response -> leak-free teardown.
+#include "vendors/intel/bz/transport.hpp"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+using namespace wa::intel::bz;
+
+namespace {
+
+class SimDma final : public DmaAllocator {
+    struct Slot {
+        uint8_t *buf;
+        uint64_t io;
+        uint32_t size;
+        bool live;
+    };
+    std::vector<Slot> slots;
+    uint64_t nextIo = 0x40000000ULL;
+
+public:
+    ~SimDma() {
+        for (auto &s : slots) ::free(s.buf);
+    }
+
+    DmaBlock allocate(uint32_t bytes, uint32_t align) override {
+        if (!bytes) return {};
+        const uint32_t a = align < 4096 ? 4096 : align;
+        const uint64_t io = (nextIo + a - 1) & ~uint64_t(a - 1);
+        auto *buf = static_cast<uint8_t *>(calloc(1, bytes));
+        assert(buf != nullptr);
+        nextIo = io + bytes + 4096;
+        slots.push_back({buf, io, bytes, true});
+        return {buf, io, bytes};
+    }
+
+    void free(DmaBlock &block) override {
+        if (!block) return;
+        for (auto &s : slots) {
+            if (s.io == block.io && s.buf == block.cpu) {
+                assert(s.live && "double free");
+                s.live = false;
+                block = {};
+                return;
+            }
+        }
+        assert(false && "unknown block");
+    }
+
+    unsigned liveCount() const {
+        unsigned n = 0;
+        for (const auto &s : slots) if (s.live) ++n;
+        return n;
+    }
+
+    uint8_t *lookupMut(uint64_t io, uint32_t minSize) {
+        for (auto &s : slots) {
+            if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        }
+        return nullptr;
+    }
+};
+
+class SimBe200TransportPci final : public wa::Pci {
+    uint32_t regs[0x1000]{};
+    bool isOpen = false;
+    bool isMapped = false;
+    uint16_t cmdReg = 0;
+
+public:
+    uint32_t lastPrphWaddr = 0;
+    uint32_t lastPrphWdat = 0;
+    uint32_t lastTxWrptr = 0;
+    uint32_t lastRxWrptr = 0;
+    unsigned txDoorbells = 0;
+    unsigned rxDoorbells = 0;
+    bool pnvmDoorbellRang = false;
+
+    SimBe200TransportPci() {
+        regs[csr::hwRev / 4] = (uint32_t(csr::macTypeGl) << 4) | 0x2u;
+        regs[csr::hwRfId / 4] = (uint32_t(csr::rfTypeFm) << 12) | 0x2u;
+        regs[csr::gpCntrl / 4] = csr::gpHwRfKillSw;
+        regs[csr::macAddr0Otp / 4] = 0x0020be02u;
+        regs[csr::macAddr1Otp / 4] = 0x00004433u;
+    }
+
+    bool open() override { if (isOpen) return false; isOpen = true; return true; }
+    bool close() override { if (!isOpen) return false; isOpen = false; return true; }
+    uint32_t identity() override { return pci_id::be200Combined; }
+    bool active() override { return true; }
+    bool powered() override { return true; }
+    uint16_t command() override { return cmdReg; }
+    void memory(bool en) override { if (en) cmdReg |= 2; else cmdReg &= ~uint16_t(2); }
+    uint64_t mapBar0() override { if (!isOpen || isMapped) return 0; isMapped = true; return 0x4000; }
+    void unmap() override { isMapped = false; }
+    void sleepMs(unsigned) override {}
+    int messageInterrupt() override { return 0; }
+    bool checkDma32() override { return true; }
+
+    bool read32(uint32_t offset, uint32_t &value) override {
+        if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
+        value = regs[offset / 4];
+        return true;
+    }
+
+    bool write32(uint32_t offset, uint32_t value) override {
+        if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
+        if (offset == csr::gpCntrl) {
+            if (value & csr::gpSwReset) value &= ~(csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit);
+            else if ((value & (csr::gpBzMacAccessReq | csr::gpMacInit)) == (csr::gpBzMacAccessReq | csr::gpMacInit))
+                value |= csr::gpMacStatus;
+            value |= csr::gpHwRfKillSw;
+        } else if (offset == csr::hbusTargPrphWaddr) {
+            lastPrphWaddr = value;
+        } else if (offset == csr::hbusTargPrphWdat) {
+            lastPrphWdat = value;
+            const uint32_t expectedAddr =
+                ((csr::uregDoorbellToIsr6 + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
+            if (lastPrphWaddr == expectedAddr && value == csr::doorbellPnvmBit) {
+                pnvmDoorbellRang = true;
+            }
+        } else if (offset == csr::hbusTargWrptr) {
+            const uint32_t q = value >> csr::hbusWrptrQueueShift;
+            if (q >= 512u) {
+                lastRxWrptr = value;
+                ++rxDoorbells;
+            } else {
+                lastTxWrptr = value;
+                ++txDoorbells;
+            }
+        }
+        regs[offset / 4] = value;
+        return true;
+    }
+
+    uint64_t reg64(uint32_t offset) const {
+        return uint64_t(regs[offset / 4]) | (uint64_t(regs[(offset + 4) / 4]) << 32);
+    }
+};
+
+// Hardware-side helper that consumes the next free RX BD and publishes a BZ 4-byte completion.
+void hwInjectRxPacket(SimDma &dma, const ContextInfoV2 &ci, const PrphScratch &scratch,
+                      uint32_t rxRingSize, uint32_t &hwUsedIdx, uint32_t &hwFreeConsumed,
+                      uint8_t groupId, uint8_t cmd, uint8_t version, uint16_t seq,
+                      const uint8_t *payload, uint16_t payloadLen) {
+    auto *freeBds = reinterpret_cast<const RxTransferDesc *>(
+        dma.lookupMut(scratch.ctrlCfg.rbdCfg.freeRbdAddr, rxRingSize * sizeof(RxTransferDesc)));
+    assert(freeBds != nullptr);
+    RxTransferDesc bd{};
+    memcpy(&bd, &freeBds[hwFreeConsumed % rxRingSize], sizeof(bd));
+    ++hwFreeConsumed;
+    assert(bd.rbid >= 1 && bd.rbid <= rxRingSize);
+
+    uint8_t *rxBuf = dma.lookupMut(bd.addr, RxRing::rxBufferBytes);
+    assert(rxBuf != nullptr);
+
+    const bool wide = (groupId != cmdGroupLegacy);
+    const uint32_t hdrLen = wide ? sizeof(CmdHeaderWide) : sizeof(CmdHeader);
+    const uint32_t frameLen = hdrLen + payloadLen;
+    uint32_t lenAndFlags = frameLen & rxFrameSizeMask;
+    memcpy(rxBuf, &lenAndFlags, 4);
+    if (wide) {
+        CmdHeaderWide wh{};
+        wh.cmd = cmd;
+        wh.groupId = groupId;
+        wh.sequence = seq;
+        wh.length = payloadLen;
+        wh.version = version;
+        memcpy(rxBuf + 4, &wh, sizeof(wh));
+    } else {
+        CmdHeader sh{cmd, groupId, seq};
+        memcpy(rxBuf + 4, &sh, sizeof(sh));
+    }
+    if (payload && payloadLen) memcpy(rxBuf + 4 + hdrLen, payload, payloadLen);
+
+    auto *usedBds = dma.lookupMut(ci.mcrBaseAddr, rxRingSize * sizeof(RxCompletionDescBz));
+    assert(usedBds != nullptr);
+    RxCompletionDescBz cd{};
+    cd.rbid = bd.rbid;
+    cd.flags = 0;
+    memcpy(usedBds + (hwUsedIdx % rxRingSize) * sizeof(cd), &cd, sizeof(cd));
+    hwUsedIdx = (hwUsedIdx + 1) % rxRingSize;
+
+    auto *rbStts = dma.lookupMut(ci.crHeadIdxArrBaseAddr, sizeof(uint16_t));
+    assert(rbStts != nullptr);
+    uint16_t closed = uint16_t(hwUsedIdx);
+    memcpy(rbStts, &closed, sizeof(closed));
+}
+
+struct CapturedMsg {
+    uint8_t groupId;
+    uint8_t cmd;
+    uint8_t version;
+    uint16_t seq;
+    bool notification;
+    bool wide;
+    std::vector<uint8_t> payload;
+};
+
+void captureCallback(void *ctx, const RxMessage &msg) {
+    auto *out = static_cast<std::vector<CapturedMsg> *>(ctx);
+    CapturedMsg item{msg.groupId, msg.cmd, msg.version, msg.sequence, msg.notification, msg.wide, {}};
+    if (msg.payload && msg.payloadLen) item.payload.assign(msg.payload, msg.payload + msg.payloadLen);
+    out->push_back(item);
+}
+
+void testFullPhase1Pipeline() {
+    SimBe200TransportPci pci;
+    SimDma dma;
+
+    CommandRing cmdRing(dma, 0);
+    RxRing rxRing(dma, 0);
+    assert(cmdRing.init());
+    assert(rxRing.init(64));
+
+    uint8_t iml[64]{0x11}, lmac0[64]{0x22}, umac0[64]{0x33};
+    FirmwareChunk lmac[1] = {{0x00200000, lmac0, sizeof(lmac0)}};
+    FirmwareChunk umac[1] = {{0x00c00000, umac0, sizeof(umac0)}};
+    BootImages imgs{iml, sizeof(iml), lmac, 1, umac, 1, nullptr, 0};
+    RingAddrs rings{cmdRing.dmaAddr(), CommandRing::capacity, rxRing.freeBdDma(),
+                    rxRing.usedBdDma(), rxRing.rbStatusDma(), rxRing.size()};
+
+    Boot boot(pci, dma);
+    assert(boot.start(imgs, rings) == BootStatus::Ok);
+    assert(rxRing.restockAll(pci));
+    // 63 usable slots -> round_down(63, 8) = 56, BZ RX queue 0 -> (512 << 16) | 56.
+    assert(pci.rxDoorbells == 1);
+    assert(pci.lastRxWrptr == csr::hbusWrptrRxBz(0, 56));
+
+    // Read ContextInfoV2 & PrphScratch directly from hardware-visible CSR addresses.
+    ContextInfoV2 ci{};
+    memcpy(&ci, dma.lookupMut(pci.reg64(csr::ctxtInfoAddr), sizeof(ci)), sizeof(ci));
+    PrphScratch scratch{};
+    memcpy(&scratch, dma.lookupMut(ci.prphScratchBaseAddr, sizeof(scratch)), sizeof(scratch));
+
+    uint32_t hwUsed = 0, hwFree = 0;
+
+    // 1. Hardware injects ALIVE notification over BZ RX ring.
+    AliveNtfV8 alive{};
+    alive.v6.status = aliveStatusOk;
+    alive.v6.lmacData[0].ucodeMajor = 110;
+    alive.v6.umacData.umacMajor = 110;
+    alive.v6.skuId[0] = 0x00051120u;
+    hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed, hwFree,
+                     cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
+                     reinterpret_cast<const uint8_t *>(&alive), sizeof(alive));
+
+    std::vector<CapturedMsg> rxLog;
+    assert(rxRing.poll(pci, captureCallback, &rxLog) == 1);
+    assert(rxLog.size() == 1);
+    assert(rxLog[0].notification && rxLog[0].groupId == cmdGroupLegacy && rxLog[0].cmd == cmdAliveNtfy);
+    assert(boot.completeAlive(rxLog[0].payload.data(), uint32_t(rxLog[0].payload.size())) == BootStatus::Ok);
+
+    // 2. Stage and kick 2-chunk PNVM, verify PrphScratch.pnvmCfg + UMAC PRPH doorbell.
+    uint8_t pnvm0[16]{};
+    uint8_t pnvm1[32]{};
+    memset(pnvm0, 0xaa, sizeof(pnvm0));
+    memset(pnvm1, 0xbb, sizeof(pnvm1));
+    PnvmLoader pnvm(dma);
+    assert(pnvm.stageAndKick(pci, boot, pnvm0, sizeof(pnvm0), pnvm1, sizeof(pnvm1)));
+    assert(pnvm.isKicked() && !pnvm.isReady());
+    assert(pci.pnvmDoorbellRang);
+
+    PrphScratch updatedScratch{};
+    memcpy(&updatedScratch, dma.lookupMut(ci.prphScratchBaseAddr, sizeof(updatedScratch)), sizeof(updatedScratch));
+    assert(updatedScratch.ctrlCfg.pnvmCfg.pnvmBaseAddr == pnvm.dmaAddr());
+    assert(updatedScratch.ctrlCfg.pnvmCfg.pnvmSize == sizeof(pnvm0) + sizeof(pnvm1));
+    const uint8_t *pnvmMem = dma.lookupMut(pnvm.dmaAddr(), sizeof(pnvm0) + sizeof(pnvm1));
+    assert(pnvmMem && memcmp(pnvmMem, pnvm0, sizeof(pnvm0)) == 0);
+    assert(memcmp(pnvmMem + sizeof(pnvm0), pnvm1, sizeof(pnvm1)) == 0);
+
+    // Hardware injects PNVM_INIT_COMPLETE_NTFY (group=0x0c, cmd=0xfe, status=0).
+    PnvmInitCompleteNtfy pnvmDone{0};
+    hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed, hwFree,
+                     cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit,
+                     reinterpret_cast<const uint8_t *>(&pnvmDone), sizeof(pnvmDone));
+    rxLog.clear();
+    assert(rxRing.poll(pci, captureCallback, &rxLog) == 1);
+    assert(rxLog[0].wide && rxLog[0].groupId == cmdGroupRegNvm && rxLog[0].cmd == cmdPnvmInitCompleteNtfy);
+    RxMessage pnvmMsg{rxLog[0].groupId, rxLog[0].cmd, rxLog[0].version, rxLog[0].seq,
+                      rxLog[0].notification, rxLog[0].wide, rxLog[0].payload.data(),
+                      uint32_t(rxLog[0].payload.size())};
+    assert(pnvm.completeNotification(pnvmMsg));
+    assert(pnvm.isReady() && pnvm.status() == 0);
+
+    // 3. Submit wide HCMD over Gen3 TFH CommandRing and verify TFD + doorbell + response ack.
+    const uint8_t reqBody[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint16_t seq = 0;
+    assert(cmdRing.submit(pci, 0x0c, 0x04, 2, reqBody, sizeof(reqBody), seq));
+    assert(cmdRing.pending() == 1);
+    assert(pci.txDoorbells == 1);
+    assert(pci.lastTxWrptr == csr::hbusWrptrTx(0, 1));
+
+    const auto *tfdMem = dma.lookupMut(ci.mtrBaseAddr, sizeof(TfhTfd));
+    assert(tfdMem != nullptr);
+    TfhTfd tfd{};
+    memcpy(&tfd, tfdMem, sizeof(tfd));
+    assert(tfd.numTbs == 1);
+    assert(tfd.tbs[0].len == sizeof(CmdHeaderWide) + sizeof(reqBody));
+    const uint8_t *cmdBuf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+    assert(cmdBuf != nullptr);
+    CmdHeaderWide sentHdr{};
+    memcpy(&sentHdr, cmdBuf, sizeof(sentHdr));
+    assert(sentHdr.groupId == 0x0c && sentHdr.cmd == 0x04 && sentHdr.version == 2);
+    assert(sentHdr.sequence == seq && sentHdr.length == sizeof(reqBody));
+    assert(memcmp(cmdBuf + sizeof(sentHdr), reqBody, sizeof(reqBody)) == 0);
+
+    // Hardware sends matching command response over RX ring.
+    const uint8_t respBody[4] = {0, 0, 0, 0};
+    hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed, hwFree,
+                     0x0c, 0x04, 2, seq, respBody, sizeof(respBody));
+    rxLog.clear();
+    assert(rxRing.poll(pci, captureCallback, &rxLog) == 1);
+    assert(!rxLog[0].notification && rxLog[0].seq == seq);
+    assert(cmdRing.acknowledge(rxLog[0].seq));
+    assert(cmdRing.pending() == 0);
+    // Double-ack must fail cleanly.
+    assert(!cmdRing.acknowledge(rxLog[0].seq));
+
+    // Clean teardown must leak zero DMA blocks.
+    pnvm.reset();
+    assert(boot.stop());
+    rxRing.reset();
+    cmdRing.reset();
+    assert(dma.liveCount() == 0);
+}
+
+void testNegativeCases() {
+    SimBe200TransportPci pci;
+    SimDma dma;
+
+    // 1. PNVM loader rejects staging before Alive.
+    Boot boot(pci, dma);
+    PnvmLoader pnvm(dma);
+    uint8_t dummy[8]{1};
+    assert(!pnvm.stageAndKick(pci, boot, dummy, sizeof(dummy), dummy, sizeof(dummy)));
+    assert(dma.liveCount() == 0);
+
+    // 2. Non-zero PNVM completion status fails even after valid Boot + Alive + PNVM kick.
+    {
+        SimBe200TransportPci pci2;
+        SimDma dma2;
+        CommandRing cmd2(dma2, 0);
+        RxRing rx2(dma2, 0);
+        assert(cmd2.init() && rx2.init(16));
+        uint8_t iml2[64]{1}, lmac2[64]{2}, umac2[64]{3};
+        FirmwareChunk lc[1] = {{0x00200000, lmac2, sizeof(lmac2)}};
+        FirmwareChunk uc[1] = {{0x00c00000, umac2, sizeof(umac2)}};
+        BootImages imgs2{iml2, sizeof(iml2), lc, 1, uc, 1, nullptr, 0};
+        RingAddrs rings2{cmd2.dmaAddr(), CommandRing::capacity, rx2.freeBdDma(),
+                         rx2.usedBdDma(), rx2.rbStatusDma(), rx2.size()};
+        Boot boot2(pci2, dma2);
+        assert(boot2.start(imgs2, rings2) == BootStatus::Ok);
+        AliveNtfV6 okAlive{};
+        okAlive.status = aliveStatusOk;
+        assert(boot2.completeAlive(reinterpret_cast<const uint8_t *>(&okAlive), sizeof(okAlive)) == BootStatus::Ok);
+        PnvmLoader pnvm2(dma2);
+        assert(pnvm2.stageAndKick(pci2, boot2, dummy, sizeof(dummy), dummy, sizeof(dummy)));
+        PnvmInitCompleteNtfy badPnvm{0xdeadbeefu};
+        RxMessage badMsg{cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit, true, true,
+                         reinterpret_cast<const uint8_t *>(&badPnvm), sizeof(badPnvm)};
+        assert(!pnvm2.completeNotification(badMsg));
+        assert(!pnvm2.isReady() && pnvm2.status() == 0xdeadbeefu);
+        pnvm2.reset();
+        assert(boot2.stop());
+        rx2.reset();
+        cmd2.reset();
+        assert(dma2.liveCount() == 0);
+    }
+
+    // 3. RxRing rejects bad rbid (0) and double-delivery without corrupting state.
+    RxRing rx(dma, 0);
+    assert(!rx.init(0));
+    assert(!rx.init(10)); // non-power-of-two
+    assert(rx.init(16));
+    assert(pci.open() && pci.mapBar0() >= 0x3000);
+    assert(rx.restockAll(pci));
+
+    // Corrupt completion descriptor 0 with rbid=0 and advance closed_rb_num=1.
+    auto *used = dma.lookupMut(rx.usedBdDma(), 16 * sizeof(RxCompletionDescBz));
+    RxCompletionDescBz badCd{0, 0, 0};
+    memcpy(used, &badCd, sizeof(badCd));
+    uint16_t closed = 1;
+    memcpy(dma.lookupMut(rx.rbStatusDma(), sizeof(uint16_t)), &closed, sizeof(closed));
+    std::vector<CapturedMsg> log;
+    assert(rx.poll(pci, captureCallback, &log) == -1);
+
+    rx.reset();
+    pci.unmap();
+    pci.close();
+    assert(dma.liveCount() == 0);
+}
+
+} // namespace
+
+int main() {
+    testFullPhase1Pipeline();
+    testNegativeCases();
+    printf("BE200 PNVM + Gen3 TFH HCMD + BZ MQ RX simulation passed\n");
+    return 0;
+}

@@ -1,0 +1,37 @@
+{
+  "repository": "https://gitlab.com/kernel-firmware/linux-firmware",
+  "commit": "9a2a3333228a853a6e1f0fbb4ce0176335c337df",
+  "usb_ids": [
+    "8087:0036"
+  ],
+  "files": [
+    {
+      "path": "intel/ibt-0190-0291-iml.sfi",
+      "size": 57344,
+      "sha256": "e42c307a6ffaaf0c2047fd6a8a849ab7b21e04959891d8e6844af19c94e7b2ca"
+    },
+    {
+      "path": "intel/ibt-0190-0291-usb.sfi",
+      "size": 865132,
+      "sha256": "dd04fbbd6fcb32ba84bd443a2783ee24da5ba00910145579a49920554db523bf"
+    },
+    {
+      "path": "intel/ibt-0190-0291-usb.ddc",
+      "size": 4,
+      "sha256": "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7"
+    },
+    {
+      "path": "intel/ibt-0190-0291.sfi",
+      "size": 866772,
+      "sha256": "cd4c9958d483ec7f2b3ba9decfa4f4d3448113c1f6fc178e46d1fe40bc8db087"
+    },
+    {
+      "path": "intel/ibt-0190-0291.ddc",
+      "size": 9,
+      "sha256": "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077"
+    }
+  ],
+  "license": "LICENSES/LICENCE.ibt-firmware",
+  "license_sha256": "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4",
+  "whence_sha256": "ec03f3a7295ef09b787fabd3767dfa8b207af5a5f65894265b24f76bbf451007"
+}

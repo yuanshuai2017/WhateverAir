@@ -1,0 +1,292 @@
+#include "transport.hpp"
+
+namespace wa::intel::bz {
+
+bool writeUmacPrph(Pci &pci, uint32_t offset, uint32_t value) {
+    const uint32_t addr = ((offset + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
+    return pci.write32(csr::hbusTargPrphWaddr, addr) && pci.write32(csr::hbusTargPrphWdat, value);
+}
+
+bool readUmacPrph(Pci &pci, uint32_t offset, uint32_t &value) {
+    const uint32_t addr = ((offset + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
+    return pci.write32(csr::hbusTargPrphRaddr, addr) && pci.read32(csr::hbusTargPrphRdat, value);
+}
+
+bool parseRxPacket(const uint8_t *buf, uint32_t maxBytes, RxMessage &out) {
+    out = {};
+    if (!buf || maxBytes < sizeof(RxPacketHeader)) return false;
+
+    RxPacketHeader pkt{};
+    __builtin_memcpy(&pkt, buf, sizeof(pkt));
+    const uint32_t frameLen = pkt.lenAndFlags & rxFrameSizeMask;
+    if (frameLen < sizeof(CmdHeader) || frameLen + 4u > maxBytes) return false;
+
+    out.cmd = pkt.hdr.cmd;
+    out.groupId = pkt.hdr.groupId;
+    out.sequence = pkt.hdr.sequence;
+    out.notification = (pkt.hdr.sequence & seqRxNotificationBit) != 0;
+    out.wide = (pkt.hdr.groupId != cmdGroupLegacy);
+
+    if (out.wide) {
+        if (frameLen < sizeof(CmdHeaderWide)) return false;
+        CmdHeaderWide wh{};
+        __builtin_memcpy(&wh, buf + 4u, sizeof(wh));
+        const uint32_t available = frameLen - sizeof(CmdHeaderWide);
+        if (wh.length > available) return false;
+        out.version = wh.version;
+        out.payload = buf + 4u + sizeof(CmdHeaderWide);
+        out.payloadLen = wh.length;
+    } else {
+        out.version = 0;
+        out.payload = buf + 4u + sizeof(CmdHeader);
+        out.payloadLen = frameLen - sizeof(CmdHeader);
+    }
+    return true;
+}
+
+bool PnvmLoader::stageAndKick(Pci &pci, Boot &boot, const uint8_t *chunk0, uint32_t len0,
+                              const uint8_t *chunk1, uint32_t len1) {
+    if (kicked || !boot.info().alive || !boot.prphScratchCpu() ||
+        !chunk0 || !len0 || !chunk1 || !len1 || len1 > UINT32_MAX - len0) {
+        return false;
+    }
+    const uint32_t total = len0 + len1;
+    block = dma.allocate(total, 4096);
+    if (!block) return false;
+
+    __builtin_memcpy(block.cpu, chunk0, len0);
+    __builtin_memcpy(block.cpu + len0, chunk1, len1);
+
+    PrphScratchPnvmCfg cfg{};
+    cfg.pnvmBaseAddr = block.io;
+    cfg.pnvmSize = total;
+    constexpr size_t pnvmCfgOffset =
+        offsetof(PrphScratch, ctrlCfg) + offsetof(PrphScratchCtrlCfg, pnvmCfg);
+    __builtin_memcpy(boot.prphScratchCpu() + pnvmCfgOffset, &cfg, sizeof(cfg));
+
+    if (!writeUmacPrph(pci, csr::uregDoorbellToIsr6, csr::doorbellPnvmBit)) {
+        PrphScratchPnvmCfg zero{};
+        __builtin_memcpy(boot.prphScratchCpu() + pnvmCfgOffset, &zero, sizeof(zero));
+        dma.free(block);
+        return false;
+    }
+
+    kicked = true;
+    ready = false;
+    lastStatus = 0;
+    return true;
+}
+
+bool PnvmLoader::completeNotification(const RxMessage &msg) {
+    if (!kicked || ready || !msg.notification || msg.groupId != cmdGroupRegNvm ||
+        msg.cmd != cmdPnvmInitCompleteNtfy || !msg.payload ||
+        msg.payloadLen < sizeof(PnvmInitCompleteNtfy)) {
+        return false;
+    }
+    PnvmInitCompleteNtfy ntfy{};
+    __builtin_memcpy(&ntfy, msg.payload, sizeof(ntfy));
+    lastStatus = ntfy.status;
+    if (ntfy.status != 0) return false;
+    ready = true;
+    return true;
+}
+
+void PnvmLoader::reset() {
+    dma.free(block);
+    kicked = false;
+    ready = false;
+    lastStatus = 0;
+}
+
+bool CommandRing::init() {
+    if (allocated) return false;
+    tfdRing = dma.allocate(capacity * sizeof(TfhTfd), 4096);
+    if (!tfdRing) return false;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        payloads[i] = dma.allocate(4096, 4096);
+        if (!payloads[i]) {
+            reset();
+            return false;
+        }
+        inFlight[i] = false;
+    }
+    writePtr = 0;
+    pendingCount = 0;
+    allocated = true;
+    return true;
+}
+
+void CommandRing::reset() {
+    for (uint32_t i = 0; i < capacity; ++i) {
+        dma.free(payloads[i]);
+        inFlight[i] = false;
+    }
+    dma.free(tfdRing);
+    writePtr = 0;
+    pendingCount = 0;
+    allocated = false;
+}
+
+bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version,
+                         const uint8_t *payload, uint16_t payloadLen, uint16_t &outSeq) {
+    if (!allocated || pendingCount >= capacity || payloadLen > maxPayloadBytes ||
+        (payloadLen > 0 && !payload) || inFlight[writePtr]) {
+        return false;
+    }
+    const uint32_t slot = writePtr;
+    const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
+    const bool wide = (groupId != cmdGroupLegacy);
+    const uint32_t hdrLen = wide ? sizeof(CmdHeaderWide) : sizeof(CmdHeader);
+    const uint32_t totalLen = hdrLen + payloadLen;
+
+    uint8_t *buf = payloads[slot].cpu;
+    if (wide) {
+        CmdHeaderWide wh{};
+        wh.cmd = cmd;
+        wh.groupId = groupId;
+        wh.sequence = seq;
+        wh.length = payloadLen;
+        wh.version = version;
+        __builtin_memcpy(buf, &wh, sizeof(wh));
+    } else {
+        CmdHeader sh{cmd, groupId, seq};
+        __builtin_memcpy(buf, &sh, sizeof(sh));
+    }
+    if (payloadLen > 0) __builtin_memcpy(buf + hdrLen, payload, payloadLen);
+
+    TfhTfd tfd{};
+    tfd.numTbs = 1;
+    tfd.tbs[0].len = uint16_t(totalLen);
+    tfd.tbs[0].addr = payloads[slot].io;
+    __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
+
+    const uint32_t nextWrite = (slot + 1u) % capacity;
+    if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrTx(queueId, nextWrite))) {
+        return false;
+    }
+
+    inFlight[slot] = true;
+    writePtr = nextWrite;
+    ++pendingCount;
+    outSeq = seq;
+    return true;
+}
+
+bool CommandRing::acknowledge(uint16_t sequence) {
+    if (!allocated || (sequence & seqRxNotificationBit)) return false;
+    const uint32_t q = (sequence >> 8) & 0x1fu;
+    const uint32_t slot = sequence & 0xffu;
+    if (q != queueId || slot >= capacity || !inFlight[slot]) return false;
+    inFlight[slot] = false;
+    --pendingCount;
+    return true;
+}
+
+bool RxRing::init(uint32_t entries) {
+    if (allocated || entries < 16u || entries > maxEntries || (entries & (entries - 1u)) != 0) {
+        return false;
+    }
+    freeBd = dma.allocate(entries * sizeof(RxTransferDesc), 4096);
+    usedBd = dma.allocate(entries * sizeof(RxCompletionDescBz), 4096);
+    rbStatus = dma.allocate(4096, 4096);
+    if (!freeBd || !usedBd || !rbStatus) {
+        reset();
+        return false;
+    }
+    for (uint32_t i = 0; i < entries; ++i) {
+        buffers[i] = dma.allocate(rxBufferBytes, 4096);
+        if (!buffers[i]) {
+            ringSize = entries;
+            reset();
+            return false;
+        }
+        ownedByHw[i] = false;
+    }
+    ringSize = entries;
+    readIdx = 0;
+    writeIdx = 0;
+    writeActual = 0;
+    allocated = true;
+    return true;
+}
+
+bool RxRing::pushDoorbell(Pci &pci) {
+    const uint32_t rounded = writeIdx & ~7u;
+    if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrRxBz(queueId, rounded))) {
+        return false;
+    }
+    writeActual = rounded;
+    return true;
+}
+
+bool RxRing::restockAll(Pci &pci) {
+    if (!allocated || ringSize < 16u) return false;
+    const uint32_t usable = ringSize - 1u;
+    for (uint32_t i = 0; i < usable; ++i) {
+        RxTransferDesc bd{};
+        bd.rbid = uint16_t(i + 1u); // 1-based VID
+        bd.addr = buffers[i].io;
+        __builtin_memcpy(freeBd.cpu + i * sizeof(RxTransferDesc), &bd, sizeof(bd));
+        ownedByHw[i] = true;
+    }
+    readIdx = 0;
+    writeIdx = usable;
+    return pushDoorbell(pci);
+}
+
+int RxRing::poll(Pci &pci, DeliveryFn callback, void *ctx) {
+    if (!allocated || !callback) return -1;
+    uint16_t closedRaw = 0;
+    __builtin_memcpy(&closedRaw, rbStatus.cpu, sizeof(closedRaw));
+    const uint32_t closed = uint32_t(closedRaw) & (ringSize - 1u);
+
+    int delivered = 0;
+    while (readIdx != closed) {
+        RxCompletionDescBz cd{};
+        __builtin_memcpy(&cd, usedBd.cpu + readIdx * sizeof(RxCompletionDescBz), sizeof(cd));
+        if ((cd.flags & rxCdFlagFragmented) != 0 || cd.rbid == 0 || cd.rbid > ringSize) {
+            return -1;
+        }
+        const uint32_t idx = uint32_t(cd.rbid) - 1u;
+        if (!ownedByHw[idx]) return -1;
+        ownedByHw[idx] = false;
+
+        RxMessage msg{};
+        if (!parseRxPacket(buffers[idx].cpu, rxBufferBytes, msg)) {
+            return -1;
+        }
+        callback(ctx, msg);
+
+        // Recycle buffer immediately into the next free BD slot.
+        RxTransferDesc refill{};
+        refill.rbid = cd.rbid;
+        refill.addr = buffers[idx].io;
+        __builtin_memcpy(freeBd.cpu + writeIdx * sizeof(RxTransferDesc), &refill, sizeof(refill));
+        ownedByHw[idx] = true;
+        writeIdx = (writeIdx + 1u) & (ringSize - 1u);
+        readIdx = (readIdx + 1u) & (ringSize - 1u);
+        ++delivered;
+    }
+
+    if (delivered > 0 && (writeIdx & ~7u) != writeActual) {
+        if (!pushDoorbell(pci)) return -1;
+    }
+    return delivered;
+}
+
+void RxRing::reset() {
+    for (uint32_t i = 0; i < ringSize; ++i) {
+        dma.free(buffers[i]);
+        ownedByHw[i] = false;
+    }
+    dma.free(rbStatus);
+    dma.free(usedBd);
+    dma.free(freeBd);
+    ringSize = 0;
+    readIdx = 0;
+    writeIdx = 0;
+    writeActual = 0;
+    allocated = false;
+}
+
+} // namespace wa::intel::bz

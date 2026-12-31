@@ -1,0 +1,87 @@
+{
+  "source": "https://github.com/torvalds/linux.git",
+  "path": "drivers/net/wireless/intel/iwlwifi",
+  "revision": "f69035c81d74357401522b7e4275fa6d7f482a85",
+  "pci_ids": [
+    "8086:272b"
+  ],
+  "family": "bz/gl-c0-fm-c0",
+  "opmode": "iwlmld",
+  "ucode_core_release": 110,
+  "config_on": [
+    "PCI",
+    "IWLWIFI",
+    "IWLMLD",
+    "IWLWIFI_OPMODE_MODULAR"
+  ],
+  "config_off": [
+    "IWLDVM",
+    "IWLMVM",
+    "IWLMEI",
+    "IWLWIFI_DEBUGFS",
+    "IWLWIFI_KUNIT_TESTS"
+  ],
+  "groups": {
+    "platform": [
+      "iwl-drv.c",
+      "pcie/drv.c",
+      "pcie/ctxt-info-v2.c",
+      "pcie/trans.c",
+      "pcie/trans-gen2.c",
+      "pcie/tx-gen2.c",
+      "pcie/rx.c"
+    ],
+    "firmware": [
+      "fw/init.c",
+      "fw/paging.c",
+      "fw/pnvm.c",
+      "iwl-nvm-parse.c",
+      "cfg/bz.c",
+      "cfg/rf-fm.c"
+    ],
+    "lifecycle": [
+      "mld/mld.c",
+      "mld/fw.c",
+      "mld/iface.c",
+      "mld/link.c",
+      "mld/phy.c",
+      "mld/sta.c",
+      "mld/regulatory.c",
+      "mld/power.c",
+      "mld/notif.c"
+    ],
+    "scan_and_coex": [
+      "mld/scan.c",
+      "mld/roc.c",
+      "mld/session-protect.c",
+      "mld/mcc.c"
+    ],
+    "data": [
+      "mld/tx.c",
+      "mld/rx.c",
+      "mld/agg.c",
+      "mld/key.c",
+      "mld/tlc.c",
+      "mld/mac80211.c"
+    ]
+  },
+  "firmware": {
+    "source": "https://gitlab.com/kernel-firmware/linux-firmware",
+    "revision": "9a2a3333228a853a6e1f0fbb4ce0176335c337df",
+    "license_path": "LICENSES/LICENCE.iwlwifi-firmware",
+    "license_sha256": "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5",
+    "whence_sha256": "ec03f3a7295ef09b787fabd3767dfa8b207af5a5f65894265b24f76bbf451007",
+    "files": [
+      {
+        "path": "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c110.ucode",
+        "size": 2083712,
+        "sha256": "c84fbc0defc3776afbe8a6bc8fb42be5031c4248d0563e7fb9f9ccf44a1f26b6"
+      },
+      {
+        "path": "intel/iwlwifi/iwlwifi-gl-c0-fm-c0.pnvm",
+        "size": 295036,
+        "sha256": "f481e3b0403ca43a0a444b01c04fa4d1582868afcb026b1e697905f0039ccfa3"
+      }
+    ]
+  }
+}
