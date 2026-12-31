@@ -1,0 +1,229 @@
+#include "datapath.hpp"
+
+namespace wa::intel::bz {
+
+namespace {
+int8_t decodeRssi(uint8_t energyA, uint8_t energyB) {
+    uint8_t best = 0;
+    if (energyA > 0 && energyA < 128) best = energyA;
+    if (energyB > 0 && energyB < 128 && (!best || energyB < best)) best = energyB;
+    return best ? int8_t(-int(best)) : int8_t(-127);
+}
+} // namespace
+
+uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len) {
+    if (!frame || len < 10u) return 0;
+    const uint8_t type = (frame[0] >> 2) & 0x3u;
+    const uint8_t subtype = (frame[0] >> 4) & 0xfu;
+    uint16_t hdr = 24u;
+    if (type == 0u) {
+        // Management frame: 24 B (+4 B HT Control if Order bit set).
+        if (frame[1] & 0x80u) hdr += 4u;
+    } else if (type == 1u) {
+        // Control frame: ACK/CTS = 10 B, RTS/BAR/etc. = 16 B.
+        hdr = (subtype == 0x0cu || subtype == 0x0du) ? 10u : 16u;
+    } else if (type == 2u) {
+        // Data frame: 24 B (+6 B Addr4 if ToDS&FromDS, +2 B QoS if subtype bit 3, +4 B HT Ctrl if Order).
+        if ((frame[1] & 0x03u) == 0x03u) hdr += 6u;
+        if (subtype & 0x08u) {
+            hdr += 2u;
+            if (frame[1] & 0x80u) hdr += 4u;
+        }
+    } else {
+        return 0;
+    }
+    return (hdr <= len) ? hdr : 0u;
+}
+
+bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
+                  Gp2RxClock &clock, DecodedRxMpdu &out) {
+    out = {};
+    if (!payload || payloadLen < sizeof(RxMpduDescV3)) return false;
+
+    RxMpduDescV3 desc{};
+    __builtin_memcpy(&desc, payload, sizeof(desc));
+
+    if ((desc.status & (rx_status::crcOk | rx_status::overrunOk)) !=
+        (rx_status::crcOk | rx_status::overrunOk)) {
+        return false;
+    }
+
+    const uint32_t pad = (desc.macFlags2 & rx_status::mflg2Pad) ? 2u : 0u;
+    const uint32_t frameOffset = uint32_t(sizeof(RxMpduDescV3)) + pad;
+    if (desc.mpduLen < 10u || frameOffset > payloadLen ||
+        uint32_t(desc.mpduLen) > payloadLen - frameOffset) {
+        return false;
+    }
+
+    const uint8_t rawBand = (desc.macPhyBand >> 6) & 3u;
+    if (rawBand == 0u) out.band = 5;
+    else if (rawBand == 1u) out.band = 2;
+    else if (rawBand == 2u) out.band = 6;
+    else return false;
+
+    out.frame = payload + frameOffset;
+    out.frameLen = desc.mpduLen;
+    out.macHdrLen = dot11HeaderLen(out.frame, out.frameLen);
+    out.channel = desc.channel;
+    out.signalDbm = decodeRssi(desc.energyA, desc.energyB);
+    out.staId = uint8_t((desc.status & rx_status::staIdMask) >> 24);
+    out.duplicate = (desc.status & rx_status::duplicate) != 0;
+
+    const uint32_t secType = desc.status & rx_status::secMask;
+    if (secType == rx_status::secCcm) {
+        // Verified against Linux iwlmld (mld/rx.c): HW decrypts CCMP, strips 8-byte MIC, and retains
+        // the 8-byte CCMP ExtIV header immediately following the 802.11 MAC header.
+        const bool hwOk = (desc.status & rx_status::decrypted) != 0 &&
+                          (desc.status & rx_status::micOk) != 0 &&
+                          (desc.status & rx_status::replayError) == 0;
+        if (hwOk && out.macHdrLen >= 24u && uint32_t(out.macHdrLen) + 8u <= out.frameLen) {
+            const uint8_t *extiv = out.frame + out.macHdrLen;
+            if ((extiv[3] & 0x20u) != 0u && extiv[2] == 0u) {
+                out.ccmpIvLen = 8u;
+                out.ccmpKeyId = uint8_t(extiv[3] >> 6);
+                out.ccmpPn = uint64_t(extiv[0]) |
+                             (uint64_t(extiv[1]) << 8) |
+                             (uint64_t(extiv[4]) << 16) |
+                             (uint64_t(extiv[5]) << 24) |
+                             (uint64_t(extiv[6]) << 32) |
+                             (uint64_t(extiv[7]) << 40);
+                out.ccmpDecrypted = true;
+            } else {
+                out.cipherRejected = true;
+            }
+        } else {
+            out.cipherRejected = true;
+        }
+    } else if (secType != rx_status::secNone) {
+        out.cipherRejected = true;
+    }
+
+    const uint32_t mod = desc.rateNFlags & rate_v2::modTypeMask;
+    if (mod == rate_v2::modHe || mod == rate_v2::modEht) out.phyMode = PhyMode::He;
+    else if (mod == rate_v2::modVht) out.phyMode = PhyMode::Vht;
+    else if (mod == rate_v2::modHt) out.phyMode = PhyMode::Ht;
+    else out.phyMode = PhyMode::Legacy;
+
+    const uint32_t bwCode = (desc.rateNFlags & rate_v2::chanWidthMask) >> rate_v2::chanWidthPos;
+    out.widthMHz = (bwCode <= 3u) ? uint8_t(20u << bwCode) : 20u;
+    out.streams = (mod >= rate_v2::modHt && (desc.rateNFlags & rate_v2::nssMskV2)) ? 2u : 1u;
+
+    out.gp2Tick = desc.gp2OnAirRise;
+    out.moment = clock.observe(nowUs, desc.gp2OnAirRise, desc.gp2OnAirRise != 0);
+    return true;
+}
+
+bool TxQueue::init() {
+    if (allocated) return false;
+    tfdRing = dma.allocate(capacity * sizeof(TfhTfd), 4096);
+    if (!tfdRing) return false;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        buffers[i] = dma.allocate(4096, 4096);
+        if (!buffers[i]) {
+            reset();
+            return false;
+        }
+        slots[i] = {};
+    }
+    writePtr = 0;
+    pendingCount = 0;
+    allocated = true;
+    return true;
+}
+
+void TxQueue::reset() {
+    for (uint32_t i = 0; i < capacity; ++i) {
+        dma.free(buffers[i]);
+        slots[i] = {};
+    }
+    dma.free(tfdRing);
+    writePtr = 0;
+    pendingCount = 0;
+    allocated = false;
+}
+
+Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
+                      uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp) {
+    if (!allocated) return Offer::Fault;
+    if (!frame || frameLen < 10u || !ticket.owner) return Offer::Drop;
+    const uint16_t hdrLen = dot11HeaderLen(frame, frameLen);
+    if (!hdrLen || (hdrLen & 1u) != 0u) return Offer::Drop;
+    const uint32_t pad = (hdrLen % 4u) ? 2u : 0u;
+    if (uint32_t(frameLen) + pad > maxFrameBytes) return Offer::Drop;
+    if (pendingCount >= capacity || slots[writePtr].active) return Offer::Busy;
+
+    const uint32_t slot = writePtr;
+    const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
+
+    // Verified against Linux fw/api/tx.h + mld/tx.c + pcie/tx-gen2.c:
+    // offload_assist encodes MAC header length in 16-bit words and inserts a 2-byte dword-alignment
+    // pad after 26/30-byte headers while TxCmdV12::len holds the unpadded 802.11 frame length.
+    CmdHeader hdr{data_cmd::txCmd, cmdGroupLegacy, seq};
+    TxCmdV12 cmd{};
+    cmd.len = frameLen;
+    cmd.flags = flags;
+    cmd.offloadAssist = (uint32_t(hdrLen / 2u) << tx_offload::mhSizeShift) |
+                        (pad ? tx_offload::padBit : 0u);
+    cmd.rateNFlags = rateNFlags;
+    cmd.driverTimestamp = gp2Timestamp;
+
+    uint8_t *buf = buffers[slot].cpu;
+    __builtin_memcpy(buf, &hdr, sizeof(hdr));
+    __builtin_memcpy(buf + sizeof(hdr), &cmd, sizeof(cmd));
+    uint8_t *dst = buf + sizeof(hdr) + sizeof(cmd);
+    __builtin_memcpy(dst, frame, hdrLen);
+    if (pad) {
+        dst[hdrLen] = 0;
+        dst[hdrLen + 1] = 0;
+    }
+    if (frameLen > hdrLen) {
+        __builtin_memcpy(dst + hdrLen + pad, frame + hdrLen, frameLen - hdrLen);
+    }
+
+    const uint32_t totalLen = uint32_t(sizeof(hdr) + sizeof(cmd)) + frameLen + pad;
+    TfhTfd tfd{};
+    tfd.numTbs = 1;
+    tfd.tbs[0].len = uint16_t(totalLen);
+    tfd.tbs[0].addr = buffers[slot].io;
+    __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
+
+    const uint32_t nextWrite = (slot + 1u) % capacity;
+    if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrTx(queueId, nextWrite))) {
+        return Offer::Fault;
+    }
+
+    slots[slot] = {ticket, true, (frame[4] & 1u) != 0};
+    writePtr = nextWrite;
+    ++pendingCount;
+    return Offer::Queued;
+}
+
+bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult) {
+    if (!allocated || msg.notification || msg.groupId != cmdGroupLegacy ||
+        msg.cmd != data_cmd::txCmd || !msg.payload || msg.payloadLen < sizeof(TxRespV9)) {
+        return false;
+    }
+    TxRespV9 rsp{};
+    __builtin_memcpy(&rsp, msg.payload, sizeof(rsp));
+    if (rsp.txQueue != queueId) return false;
+
+    const uint16_t seq = rsp.status.sequence;
+    if ((seq & seqRxNotificationBit) != 0 || ((seq >> 8) & 0x1fu) != queueId) return false;
+    const uint32_t slot = seq & 0xffu;
+    if (slot >= capacity || !slots[slot].active) return false;
+
+    outTicket = slots[slot].ticket;
+    const bool mcast = slots[slot].multicast;
+    slots[slot] = {};
+    --pendingCount;
+
+    const uint16_t st = rsp.status.status & tx_status::mask;
+    if (st == tx_status::success || st == tx_status::directDone) {
+        outResult = mcast ? TxResult::Sent : TxResult::Confirmed;
+    } else {
+        outResult = TxResult::Failed;
+    }
+    return true;
+}
+
+} // namespace wa::intel::bz

@@ -1,0 +1,310 @@
+// Independent simulated BE200 c110 firmware verifying MLD control command encodings, channel ctrl_pos,
+// persistent MAC 0 across roams, Private MAC rotation, WPA2 CCMP keys, and negative guards.
+#include "vendors/intel/bz/mld.hpp"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+using namespace wa::intel::bz;
+
+namespace {
+
+class SimDma final : public DmaAllocator {
+    struct Slot { uint8_t *buf; uint64_t io; uint32_t size; bool live; };
+    std::vector<Slot> slots;
+    uint64_t nextIo = 0x50000000ULL;
+
+public:
+    ~SimDma() { for (auto &s : slots) ::free(s.buf); }
+    DmaBlock allocate(uint32_t bytes, uint32_t align) override {
+        if (!bytes) return {};
+        const uint32_t a = align < 4096 ? 4096 : align;
+        const uint64_t io = (nextIo + a - 1) & ~uint64_t(a - 1);
+        auto *buf = static_cast<uint8_t *>(calloc(1, bytes));
+        assert(buf != nullptr);
+        nextIo = io + bytes + 4096;
+        slots.push_back({buf, io, bytes, true});
+        return {buf, io, bytes};
+    }
+    void free(DmaBlock &block) override {
+        if (!block) return;
+        for (auto &s : slots) {
+            if (s.io == block.io && s.buf == block.cpu) {
+                assert(s.live);
+                s.live = false;
+                block = {};
+                return;
+            }
+        }
+        assert(false);
+    }
+    unsigned liveCount() const {
+        unsigned n = 0;
+        for (const auto &s : slots) if (s.live) ++n;
+        return n;
+    }
+    const uint8_t *lookup(uint64_t io, uint32_t minSize) const {
+        for (const auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        return nullptr;
+    }
+};
+
+struct RecordedCmd {
+    uint8_t groupId;
+    uint8_t cmd;
+    uint8_t version;
+    uint16_t seq;
+    std::vector<uint8_t> body;
+};
+
+class SimMldPci final : public wa::Pci {
+    SimDma &dma;
+    uint64_t cmdRingDma = 0;
+    uint32_t lastWrite = 0;
+
+public:
+    std::vector<RecordedCmd> cmds;
+    SimMldPci(SimDma &d) : dma(d) {}
+    void attachRing(uint64_t addr) { cmdRingDma = addr; }
+
+    bool open() override { return true; }
+    bool close() override { return true; }
+    uint32_t identity() override { return pci_id::be200Combined; }
+    bool active() override { return true; }
+    bool powered() override { return true; }
+    uint16_t command() override { return 2; }
+    void memory(bool) override {}
+    uint64_t mapBar0() override { return 0x4000; }
+    void unmap() override {}
+    void sleepMs(unsigned) override {}
+    int messageInterrupt() override { return 0; }
+    bool checkDma32() override { return true; }
+    bool read32(uint32_t, uint32_t &v) override { v = 0; return true; }
+
+    bool write32(uint32_t offset, uint32_t value) override {
+        if (offset == csr::hbusTargWrptr) {
+            const uint32_t q = value >> csr::hbusWrptrQueueShift;
+            const uint32_t nextWrite = value & 0xffffu;
+            assert(q == 0);
+            while (lastWrite != nextWrite) {
+                const auto *tfdBytes = dma.lookup(cmdRingDma, CommandRing::capacity * sizeof(TfhTfd));
+                assert(tfdBytes != nullptr);
+                TfhTfd tfd{};
+                memcpy(&tfd, tfdBytes + lastWrite * sizeof(TfhTfd), sizeof(tfd));
+                assert(tfd.numTbs == 1 && tfd.tbs[0].len >= sizeof(CmdHeaderWide));
+                const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
+                assert(buf != nullptr);
+                CmdHeaderWide wh{};
+                memcpy(&wh, buf, sizeof(wh));
+                assert(wh.groupId != 0);
+                assert(sizeof(wh) + wh.length == tfd.tbs[0].len);
+                RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
+                rec.body.assign(buf + sizeof(wh), buf + sizeof(wh) + wh.length);
+                cmds.push_back(rec);
+                lastWrite = (lastWrite + 1u) % CommandRing::capacity;
+            }
+        }
+        return true;
+    }
+};
+
+void testChannelEncoding() {
+    FwChannelInfo ci{};
+    // 2.4 GHz ch 6, 20 MHz.
+    assert(encodeChannelInfo(wa::ChannelSpec(2, 6, 6, 20), ci));
+    assert(ci.band == phy_band::ghz24 && ci.channel == 6 && ci.width == phy_width::mhz20 && ci.ctrlPos == 0);
+
+    // 5 GHz ch 149, 80 MHz centered on 155 (149 is 30 MHz below center -> ctrl_pos = 1).
+    assert(encodeChannelInfo(wa::ChannelSpec(5, 149, 155, 80), ci));
+    assert(ci.band == phy_band::ghz5 && ci.channel == 155 && ci.width == phy_width::mhz80 && ci.ctrlPos == 1);
+
+    // 5 GHz ch 161, 80 MHz centered on 155 (161 is 30 MHz above center -> ctrl_pos = 0x4 | 1 = 5).
+    assert(encodeChannelInfo(wa::ChannelSpec(5, 161, 155, 80), ci));
+    assert(ci.band == phy_band::ghz5 && ci.channel == 155 && ci.width == phy_width::mhz80 && ci.ctrlPos == 5);
+
+    // 5 GHz ch 36, 40 MHz centered on 38 (36 is 10 MHz below -> ctrl_pos = 0).
+    assert(encodeChannelInfo(wa::ChannelSpec(5, 36, 38, 40), ci));
+    assert(ci.band == phy_band::ghz5 && ci.channel == 38 && ci.width == phy_width::mhz40 && ci.ctrlPos == 0);
+
+    // 5 GHz ch 40, 40 MHz centered on 38 (40 is 10 MHz above -> ctrl_pos = 4).
+    assert(encodeChannelInfo(wa::ChannelSpec(5, 40, 38, 40), ci));
+    assert(ci.band == phy_band::ghz5 && ci.channel == 38 && ci.width == phy_width::mhz40 && ci.ctrlPos == 4);
+
+    // Invalid spec rejected.
+    assert(!encodeChannelInfo(wa::ChannelSpec{}, ci));
+}
+
+void testStationLifecycleAndPersistentMac0() {
+    SimDma dma;
+    SimMldPci pci(dma);
+    CommandRing ring(dma, 0);
+    assert(ring.init());
+    pci.attachRing(ring.dmaAddr());
+
+    MldController mld(pci, ring);
+    const wa::MacAddress mac1{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x01}};
+    uint16_t seq = 0;
+
+    // 1. Open persistent MAC 0.
+    assert(mld.openStationMac(mac1, seq));
+    assert(ring.acknowledge(seq));
+    assert(mld.hasMac() && !mld.hasLink());
+    assert(pci.cmds.size() == 1);
+    assert(pci.cmds[0].groupId == mld_cmd::grpMacConf &&
+           pci.cmds[0].cmd == mld_cmd::macConfig &&
+           pci.cmds[0].version == mld_cmd::macConfigVer);
+    MacConfigCmd mc{};
+    memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
+    assert(mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Add) && mc.macType == mac_type::bssSta);
+    assert(memcmp(mc.localMldAddr, mac1.bytes, 6) == 0 && mc.client.isAssoc == 0 && mc.client.assocId == 0);
+
+    // 2. Prepare association on ch 149 (20 MHz initial).
+    pci.cmds.clear();
+    wa::Profile ap{};
+    const uint8_t bssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
+    memcpy(ap.bssid, bssid, 6);
+    ap.channel = 149;
+    ap.interval = 100;
+    ap.dtim = 2;
+    ap.capability = 0x400; // shortSlot
+    assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
+    assert(mld.hasLink() && !mld.isAssociated());
+    // Expect PHY_CONTEXT(ADD), LINK_CONFIG(ADD), STA_CONFIG(ADD).
+    assert(pci.cmds.size() == 3);
+    assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
+           pci.cmds[0].version == mld_cmd::phyContextVer);
+    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig &&
+           pci.cmds[1].version == mld_cmd::linkConfigVer);
+    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::staConfig &&
+           pci.cmds[2].version == mld_cmd::staConfigVer);
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+
+    // 3. Bind after association: widen to HE80 (ch 149 center 155), AID=7, WMM active.
+    pci.cmds.clear();
+    wa::Wmm wmm{};
+    wmm.active = true;
+    wa::LinkPhy phy = wa::LinkPhy::legacy(wa::ChannelSpec(5, 149, 155, 80));
+    phy.mode = wa::PhyMode::He;
+    phy.streams = 2;
+    assert(mld.bind(7, wmm, phy));
+    assert(mld.isAssociated());
+    // Expect PHY_CONTEXT(MODIFY 80MHz), MAC_CONFIG(MODIFY isAssoc=1 aid=7 he=1), LINK_CONFIG(MODIFY), STA_CONFIG(MODIFY).
+    assert(pci.cmds.size() == 4);
+    PhyContextCmd pc{};
+    memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
+    assert(pc.action == uint32_t(CtxtAction::Modify) && pc.ci.width == phy_width::mhz80 && pc.ci.channel == 155);
+    memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 1 && mc.client.assocId == 7 &&
+           mc.wifiGen.heSupport == 1);
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+
+    // 4. Install PTK and GTK (CCMP-128).
+    pci.cmds.clear();
+    const uint8_t ptk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const uint8_t gtk[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+    assert(mld.installKey(false, 0, ptk));
+    assert(mld.installKey(true, 1, gtk));
+    assert(pci.cmds.size() == 2);
+    SecKeyCmd sk0{}, sk1{};
+    memcpy(&sk0, pci.cmds[0].body.data(), sizeof(sk0));
+    memcpy(&sk1, pci.cmds[1].body.data(), sizeof(sk1));
+    assert(sk0.action == uint32_t(CtxtAction::Add) && sk0.u.add.keyId == 0 &&
+           sk0.u.add.keyFlags == sec_key_flags::cipherCcmp && memcmp(sk0.u.add.key, ptk, 16) == 0);
+    assert(sk1.action == uint32_t(CtxtAction::Add) && sk1.u.add.keyId == 1 &&
+           sk1.u.add.keyFlags == (sec_key_flags::cipherCcmp | sec_key_flags::mcastKey | sec_key_flags::noTx));
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+
+    // 4b. Dynamic WMM contention update maps wire ACI (0=BE, 1=BK, 2=VI, 3=VO) -> FW AC (0=BK, 1=BE, 2=VI, 3=VO).
+    pci.cmds.clear();
+    wa::Wmm wmm2{};
+    wmm2.active = true;
+    wmm2.ac[0] = {15, 1023, 0, 5, 0};   // wire BE -> FW ac[1], fifo mask 0x02
+    wmm2.ac[1] = {15, 1023, 0, 7, 0};   // wire BK -> FW ac[0], fifo mask 0x01
+    assert(mld.updateContention(wmm2));
+    assert(pci.cmds.size() == 1 && pci.cmds[0].cmd == mld_cmd::linkConfig);
+    LinkConfigCmd lc{};
+    memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify));
+    assert(lc.ac[0].aifsn == 7 && lc.ac[0].fifosMask == (1u << 0));
+    assert(lc.ac[1].aifsn == 5 && lc.ac[1].fifosMask == (1u << 1));
+    assert(ring.acknowledge(pci.cmds[0].seq));
+
+    // 5. Disconnect (clear): must remove keys, STA, LINK, PHY, and reset MAC 0 assoc_id=0 WITHOUT removing MAC 0!
+    pci.cmds.clear();
+    assert(mld.clear());
+    assert(mld.hasMac() && !mld.hasLink() && !mld.isAssociated());
+    bool sawMacRemove = false;
+    bool sawMacDeassoc = false;
+    bool sawStaRemove = false;
+    for (const auto &c : pci.cmds) {
+        assert(ring.acknowledge(c.seq));
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::macConfig) {
+            memcpy(&mc, c.body.data(), sizeof(mc));
+            if (mc.action == uint32_t(CtxtAction::Remove)) sawMacRemove = true;
+            if (mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 0 && mc.client.assocId == 0)
+                sawMacDeassoc = true;
+        }
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staRemove) sawStaRemove = true;
+    }
+    assert(!sawMacRemove && "MAC 0 must stay resident across roams/disconnects");
+    assert(sawMacDeassoc && sawStaRemove);
+
+    // 6. Private Wi-Fi Address rotation removes MAC 0 and re-adds it with new MAC.
+    pci.cmds.clear();
+    const wa::MacAddress mac2{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x02}};
+    uint16_t rmSeq = 0, addSeq = 0;
+    assert(mld.changeStationMac(mac2, rmSeq, addSeq));
+    assert(ring.acknowledge(rmSeq) && ring.acknowledge(addSeq));
+    assert(pci.cmds.size() == 2);
+    memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Remove));
+    memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Add) && memcmp(mc.localMldAddr, mac2.bytes, 6) == 0);
+
+    // 7. Close MAC 0 cleanly on shutdown.
+    pci.cmds.clear();
+    assert(mld.closeStationMac());
+    assert(!mld.hasMac());
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+    assert(ring.pending() == 0);
+
+    ring.reset();
+    assert(dma.liveCount() == 0);
+}
+
+void testNegativeGuards() {
+    SimDma dma;
+    SimMldPci pci(dma);
+    CommandRing ring(dma, 0);
+    assert(ring.init());
+    pci.attachRing(ring.dmaAddr());
+
+    MldController mld(pci, ring);
+    wa::Profile ap{};
+    ap.channel = 36;
+    ap.interval = 100;
+    // Cannot prepare before opening MAC 0.
+    assert(!mld.prepare(ap, wa::ChannelSpec(5, 36, 36, 20)));
+    // Cannot install key before association.
+    const uint8_t key[16]{1};
+    assert(!mld.installKey(false, 0, key));
+    // Reject invalid multicast station MAC.
+    uint16_t seq = 0;
+    const wa::MacAddress mcastMac{{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}};
+    assert(!mld.openStationMac(mcastMac, seq));
+
+    ring.reset();
+    assert(dma.liveCount() == 0);
+}
+
+} // namespace
+
+int main() {
+    testChannelEncoding();
+    testStationLifecycleAndPersistentMac0();
+    testNegativeGuards();
+    printf("BE200 c110 MLD control commands & persistent MAC 0 simulation passed\n");
+    return 0;
+}

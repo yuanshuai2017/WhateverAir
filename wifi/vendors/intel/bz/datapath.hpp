@@ -1,0 +1,260 @@
+#pragma once
+
+#include "bridge/clock.hpp"
+#include "bridge/port.hpp"
+#include "bridge/wifi.hpp"
+#include "transport.hpp"
+#include <stdint.h>
+
+namespace wa::intel::bz {
+
+namespace data_cmd {
+constexpr uint8_t txCmd = 0x1c;          // grpLegacy, cmd_ver 12, notif_ver 9
+constexpr uint8_t rxMpduCmd = 0xc0;      // grpLegacy RX notification
+constexpr uint8_t baNotifCmd = 0xc5;     // grpLegacy RX notification
+} // namespace data_cmd
+
+namespace tx_flags {
+constexpr uint16_t cmdRate = 1u << 0;
+constexpr uint16_t encryptDis = 1u << 1;
+constexpr uint16_t highPri = 1u << 2;
+constexpr uint16_t rts = 1u << 3;
+constexpr uint16_t cts = 1u << 4;
+} // namespace tx_flags
+
+namespace tx_offload {
+constexpr uint32_t mhSizeShift = 8u;
+constexpr uint32_t padBit = 1u << 13;
+} // namespace tx_offload
+
+namespace tx_status {
+constexpr uint16_t mask = 0x00ffu;
+constexpr uint16_t success = 0x01u;
+constexpr uint16_t directDone = 0x02u;
+} // namespace tx_status
+
+namespace rx_status {
+constexpr uint32_t crcOk = 1u << 0;
+constexpr uint32_t overrunOk = 1u << 1;
+constexpr uint32_t srcStaFound = 1u << 2;
+constexpr uint32_t keyValid = 1u << 3;
+constexpr uint32_t icvOk = 1u << 5;
+constexpr uint32_t micOk = 1u << 6;
+constexpr uint32_t replayError = 1u << 7;
+constexpr uint32_t secMask = 0x7u << 8;
+constexpr uint32_t secNone = 0x0u << 8;
+constexpr uint32_t secCcm = 0x2u << 8;
+constexpr uint32_t decrypted = 1u << 11;
+constexpr uint32_t duplicate = 1u << 22;
+constexpr uint32_t staIdMask = 0x1f000000u;
+constexpr uint8_t mflg2Pad = 0x20u;
+} // namespace rx_status
+
+namespace rate_v2 {
+constexpr uint32_t modTypePos = 8u;
+constexpr uint32_t modTypeMask = 0x7u << modTypePos;
+constexpr uint32_t modCck = 0u << modTypePos;
+constexpr uint32_t modOfdm = 1u << modTypePos;
+constexpr uint32_t modHt = 2u << modTypePos;
+constexpr uint32_t modVht = 3u << modTypePos;
+constexpr uint32_t modHe = 4u << modTypePos;
+constexpr uint32_t modEht = 5u << modTypePos;
+constexpr uint32_t nssMskV2 = 0x10u;
+constexpr uint32_t chanWidthPos = 11u;
+constexpr uint32_t chanWidthMask = 0x7u << chanWidthPos;
+constexpr uint32_t antA = 1u << 14;
+constexpr uint32_t antB = 1u << 15;
+constexpr uint32_t antAb = antA | antB;
+} // namespace rate_v2
+
+// Packed wire structs matching Linux fw/api/{tx.h,rx.h} for c110 (TX_CMD v12, TX_RSP v9, RX_MPDU v3..v10).
+struct __attribute__((packed)) DramSecInfo {
+    uint32_t pnLow;
+    uint16_t pnHigh;
+    uint16_t auxInfo;
+};
+static_assert(sizeof(DramSecInfo) == 8);
+
+struct __attribute__((packed)) TxCmdV12 {
+    uint16_t len;
+    uint16_t flags;
+    uint32_t offloadAssist;
+    DramSecInfo dramInfo;
+    uint32_t rateNFlags;
+    uint32_t driverTimestamp;
+    uint8_t reserved[4];
+};
+static_assert(sizeof(TxCmdV12) == 28);
+
+struct __attribute__((packed)) AggTxStatus {
+    uint16_t status;
+    uint16_t sequence;
+};
+static_assert(sizeof(AggTxStatus) == 4);
+
+struct __attribute__((packed)) TxRespV9 {
+    uint8_t frameCount;
+    uint8_t btKillCount;
+    uint8_t failureRts;
+    uint8_t failureFrame;
+    uint32_t initialRate;
+    uint16_t wirelessMediaTime;
+    uint8_t paStatus;
+    uint8_t paIntegResA[3];
+    uint8_t paIntegResB[3];
+    uint8_t paIntegResC[3];
+    uint16_t measurementReqId;
+    uint8_t reducedTpc;
+    uint8_t reserved;
+    uint32_t tfdInfo;
+    uint16_t seqCtl;
+    uint16_t byteCnt;
+    uint8_t tlcInfo;
+    uint8_t raTid;
+    uint16_t frameCtrl;
+    uint16_t txQueue;
+    uint16_t reserved2;
+    AggTxStatus status;
+};
+static_assert(sizeof(TxRespV9) == 44);
+
+struct __attribute__((packed)) RxMpduDescV3 {
+    // DW2..DW6 common header (20 B)
+    uint16_t mpduLen;
+    uint8_t macFlags1;
+    uint8_t macFlags2;
+    uint8_t amsduInfo;
+    uint16_t phyInfo;
+    uint8_t macPhyBand;
+    uint32_t dw4;
+    uint32_t status;
+    uint32_t reorderData;
+    // DW7..DW17 v3..v10 body (44 B)
+    uint32_t filterMatch;
+    uint32_t rssHash;
+    uint32_t partialHash;
+    uint16_t rawXsum;
+    uint8_t reservedXsum;
+    uint8_t macContext;
+    uint32_t rateNFlags;
+    uint8_t energyA;
+    uint8_t energyB;
+    uint8_t channel;
+    uint8_t ru;
+    uint32_t gp2OnAirRise;
+    uint64_t tsfOnAirRise;
+    uint32_t phyData5;
+    uint32_t reserved;
+};
+static_assert(sizeof(RxMpduDescV3) == 64);
+
+// Calibrate BE200 32-bit GP2 microsecond RX timestamps to host monotonic time (two-window minimum delay).
+class Gp2RxClock {
+    struct Anchor {
+        uint64_t host = 0;
+        uint32_t tick = 0;
+        int64_t delay(uint64_t now, uint32_t value) const {
+            return int64_t(now - host) - int32_t(value - tick);
+        }
+    } current{}, previous{};
+    uint64_t begin = 0;
+    static constexpr uint64_t span = 1000000;
+
+public:
+    RxMoment observe(uint64_t now, uint32_t gp2Tick, bool present) {
+        const RxMoment fallback{now, RxMoment::Arrival};
+        if (!present || !now) return fallback;
+        const Anchor sample{now, gp2Tick};
+        if (!current.host || now < current.host || now - begin >= 2 * span) {
+            begin = now;
+            previous = {};
+            current = sample;
+            return fallback;
+        }
+        if (now - begin >= span) {
+            previous = current;
+            begin = now;
+            current = sample;
+        }
+        auto age = current.delay(now, gp2Tick);
+        if (age < 0) current = sample;
+        if (previous.host && now - previous.host < 2 * span) {
+            const auto other = previous.delay(now, gp2Tick);
+            if (other > age) age = other;
+        }
+        if (age > int64_t(span) || age < -int64_t(span) || (age > 0 && uint64_t(age) > now)) {
+            begin = now;
+            previous = {};
+            current = sample;
+            return fallback;
+        }
+        return {age > 0 ? now - uint64_t(age) : now, RxMoment::Mapped};
+    }
+};
+
+struct DecodedRxMpdu {
+    const uint8_t *frame = nullptr;
+    uint16_t frameLen = 0;
+    uint16_t macHdrLen = 0;
+    uint8_t ccmpIvLen = 0;
+    uint8_t ccmpKeyId = 0;
+    uint64_t ccmpPn = 0;
+    uint8_t band = 0;        // 2, 5, or 6 GHz
+    uint8_t channel = 0;
+    int8_t signalDbm = -127;
+    uint8_t staId = 0;
+    bool ccmpDecrypted = false;
+    bool cipherRejected = false;
+    bool duplicate = false;
+    PhyMode phyMode = PhyMode::Legacy;
+    uint8_t widthMHz = 20;
+    uint8_t streams = 1;
+    uint32_t gp2Tick = 0;
+    RxMoment moment{};
+};
+
+uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len);
+
+bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
+                  Gp2RxClock &clock, DecodedRxMpdu &out);
+
+// Gen3 TFH data/management TX queue (256 slots x 256 B TFD, TX_CMD v12).
+class TxQueue {
+public:
+    static constexpr uint32_t capacity = 256;
+    static constexpr uint32_t maxFrameBytes = 4096 - sizeof(CmdHeader) - sizeof(TxCmdV12);
+
+private:
+    struct Slot {
+        Ticket ticket{};
+        bool active = false;
+        bool multicast = false;
+    };
+
+    DmaAllocator &dma;
+    uint32_t queueId = 1;
+    DmaBlock tfdRing{};
+    DmaBlock buffers[capacity]{};
+    Slot slots[capacity]{};
+    uint32_t writePtr = 0;
+    uint32_t pendingCount = 0;
+    bool allocated = false;
+
+public:
+    explicit TxQueue(DmaAllocator &allocator, uint32_t qid = 1) : dma(allocator), queueId(qid) {}
+    TxQueue(const TxQueue &) = delete;
+    TxQueue &operator=(const TxQueue &) = delete;
+
+    bool init();
+    void reset();
+    Offer submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
+                 uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp = 0);
+    bool complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult);
+
+    uint64_t dmaAddr() const { return tfdRing.io; }
+    uint32_t id() const { return queueId; }
+    uint32_t pending() const { return pendingCount; }
+    bool empty() const { return pendingCount == 0; }
+};
+
+} // namespace wa::intel::bz

@@ -1,0 +1,344 @@
+// Independent simulator tests for BE200 c110 UMAC scan (v18), Gen3 TFH TX_CMD (v12),
+// TX_RSP (v9), RX_MPDU_DESC (v3/v10) with GP2 clock calibration, and negative guards.
+#include "vendors/intel/bz/datapath.hpp"
+#include "vendors/intel/bz/scan.hpp"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+
+using namespace wa::intel::bz;
+
+namespace {
+
+class SimDma final : public DmaAllocator {
+    struct Slot { uint8_t *buf; uint64_t io; uint32_t size; bool live; };
+    std::vector<Slot> slots;
+    uint64_t nextIo = 0x60000000ULL;
+
+public:
+    ~SimDma() { for (auto &s : slots) ::free(s.buf); }
+    DmaBlock allocate(uint32_t bytes, uint32_t align) override {
+        if (!bytes) return {};
+        const uint32_t a = align < 4096 ? 4096 : align;
+        const uint64_t io = (nextIo + a - 1) & ~uint64_t(a - 1);
+        auto *buf = static_cast<uint8_t *>(calloc(1, bytes));
+        assert(buf != nullptr);
+        nextIo = io + bytes + 4096;
+        slots.push_back({buf, io, bytes, true});
+        return {buf, io, bytes};
+    }
+    void free(DmaBlock &block) override {
+        if (!block) return;
+        for (auto &s : slots) {
+            if (s.io == block.io && s.buf == block.cpu) {
+                assert(s.live);
+                s.live = false;
+                block = {};
+                return;
+            }
+        }
+        assert(false);
+    }
+    unsigned liveCount() const {
+        unsigned n = 0;
+        for (const auto &s : slots) if (s.live) ++n;
+        return n;
+    }
+    const uint8_t *lookup(uint64_t io, uint32_t minSize) const {
+        for (const auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        return nullptr;
+    }
+};
+
+struct CapturedQueueWrite {
+    uint32_t queueId;
+    uint32_t writePtr;
+    std::vector<uint8_t> bytes;
+};
+
+class SimDataPci final : public wa::Pci {
+    SimDma &dma;
+    uint64_t rings[4]{};
+    uint32_t caps[4]{};
+    uint32_t lastPtr[4]{};
+
+public:
+    std::vector<CapturedQueueWrite> writes;
+    explicit SimDataPci(SimDma &d) : dma(d) {}
+    void attachQueue(uint32_t qid, uint64_t addr, uint32_t cap) {
+        assert(qid < 4);
+        rings[qid] = addr;
+        caps[qid] = cap;
+        lastPtr[qid] = 0;
+    }
+
+    bool open() override { return true; }
+    bool close() override { return true; }
+    uint32_t identity() override { return pci_id::be200Combined; }
+    bool active() override { return true; }
+    bool powered() override { return true; }
+    uint16_t command() override { return 2; }
+    void memory(bool) override {}
+    uint64_t mapBar0() override { return 0x4000; }
+    void unmap() override {}
+    void sleepMs(unsigned) override {}
+    int messageInterrupt() override { return 0; }
+    bool checkDma32() override { return true; }
+    bool read32(uint32_t, uint32_t &v) override { v = 0; return true; }
+
+    bool write32(uint32_t offset, uint32_t value) override {
+        if (offset == csr::hbusTargWrptr) {
+            const uint32_t qid = value >> csr::hbusWrptrQueueShift;
+            const uint32_t nextWrite = value & 0xffffu;
+            assert(qid < 4 && rings[qid] != 0);
+            while (lastPtr[qid] != nextWrite) {
+                const auto *tfdRing = dma.lookup(rings[qid], caps[qid] * sizeof(TfhTfd));
+                assert(tfdRing != nullptr);
+                TfhTfd tfd{};
+                memcpy(&tfd, tfdRing + lastPtr[qid] * sizeof(TfhTfd), sizeof(tfd));
+                assert(tfd.numTbs == 1 && tfd.tbs[0].len >= 4);
+                const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
+                assert(buf != nullptr);
+                CapturedQueueWrite rec{qid, lastPtr[qid], {}};
+                rec.bytes.assign(buf, buf + tfd.tbs[0].len);
+                writes.push_back(rec);
+                lastPtr[qid] = (lastPtr[qid] + 1u) % caps[qid];
+            }
+        }
+        return true;
+    }
+};
+
+void testRxMpduAndGp2Clock() {
+    Gp2RxClock clk;
+
+    // 1. Valid 5 GHz HE80 2x2 CCMP-decrypted QoS MPDU (26-byte MAC header + 8-byte CCMP ExtIV + 10-byte payload)
+    //    with 2-byte RX PAD enabled.
+    uint8_t buf[sizeof(RxMpduDescV3) + 2 + 44]{};
+    RxMpduDescV3 desc{};
+    desc.mpduLen = 44;
+    desc.macFlags2 = rx_status::mflg2Pad;
+    desc.macPhyBand = (0u << 6); // 5 GHz (PHY_BAND_5 = 0)
+    desc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::srcStaFound |
+                  rx_status::keyValid | rx_status::icvOk | rx_status::micOk |
+                  rx_status::secCcm | rx_status::decrypted | (3u << 24);
+    desc.rateNFlags = rate_v2::modHe | rate_v2::nssMskV2 | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
+    desc.energyA = 55;
+    desc.energyB = 49;
+    desc.channel = 149;
+    desc.gp2OnAirRise = 100000u;
+    memcpy(buf, &desc, sizeof(desc));
+    uint8_t *mpdu = buf + sizeof(desc) + 2;
+    mpdu[0] = 0x88; // QoS Data (26-byte MAC header)
+    mpdu[1] = 0x42; // FromDS + Protected
+    // 8-byte CCMP ExtIV at offset 26: keyId=2, ExtIV=1, PN = 0x001122334455ULL.
+    mpdu[26] = 0x55; mpdu[27] = 0x44; mpdu[28] = 0x00; mpdu[29] = uint8_t((2u << 6) | 0x20u);
+    mpdu[30] = 0x33; mpdu[31] = 0x22; mpdu[32] = 0x11; mpdu[33] = 0x00;
+    mpdu[43] = 0x5a;
+
+    DecodedRxMpdu out{};
+    // First GP2 sample establishes anchor -> Arrival precision.
+    assert(decodeRxMpdu(buf, sizeof(buf), 5000000ULL, clk, out));
+    assert(out.frameLen == 44 && out.macHdrLen == 26 && out.ccmpIvLen == 8);
+    assert(out.frame[0] == 0x88 && out.frame[43] == 0x5a);
+    assert(out.band == 5 && out.channel == 149 && out.signalDbm == -49);
+    assert(out.staId == 3 && out.ccmpDecrypted && !out.cipherRejected);
+    assert(out.ccmpKeyId == 2 && out.ccmpPn == 0x001122334455ULL);
+    assert(out.phyMode == wa::PhyMode::He && out.widthMHz == 80 && out.streams == 2);
+    assert(out.moment.source == wa::RxMoment::Arrival && out.moment.us == 5000000ULL);
+
+    // Second GP2 sample 1000 us later on air, dequeued 1200 us later -> Mapped time = 5001000 us!
+    desc.gp2OnAirRise = 101000u;
+    memcpy(buf, &desc, sizeof(desc));
+    assert(decodeRxMpdu(buf, sizeof(buf), 5001200ULL, clk, out));
+    assert(out.moment.source == wa::RxMoment::Mapped && out.moment.us == 5001000ULL);
+
+    // 1b. Malformed CCMP ExtIV (ExtIV bit cleared) must be rejected.
+    mpdu[29] = uint8_t(2u << 6);
+    assert(decodeRxMpdu(buf, sizeof(buf), 5001500ULL, clk, out));
+    assert(!out.ccmpDecrypted && out.cipherRejected);
+    mpdu[29] = uint8_t((2u << 6) | 0x20u);
+
+    // 2. Replay error must mark cipherRejected and NOT ccmpDecrypted.
+    desc.status |= rx_status::replayError;
+    memcpy(buf, &desc, sizeof(desc));
+    assert(decodeRxMpdu(buf, sizeof(buf), 5002000ULL, clk, out));
+    assert(!out.ccmpDecrypted && out.cipherRejected);
+
+    // 3. Bad CRC must fail decode cleanly.
+    desc.status &= ~rx_status::crcOk;
+    memcpy(buf, &desc, sizeof(desc));
+    assert(!decodeRxMpdu(buf, sizeof(buf), 5003000ULL, clk, out));
+
+    // 4. Truncated buffer (mpduLen exceeds available bytes with PAD) must fail.
+    desc.status |= rx_status::crcOk;
+    desc.mpduLen = 45;
+    memcpy(buf, &desc, sizeof(desc));
+    assert(!decodeRxMpdu(buf, sizeof(buf), 5004000ULL, clk, out));
+}
+
+void testTxQueueGen3() {
+    SimDma dma;
+    SimDataPci pci(dma);
+    TxQueue txq(dma, 1);
+    assert(txq.init());
+    pci.attachQueue(1, txq.dmaAddr(), TxQueue::capacity);
+
+    uint8_t frame[36]{};
+    frame[0] = 0x88; // QoS Data (26-byte MAC header -> 2-byte dword alignment pad)
+    frame[4] = 0xaa; // Unicast receiver
+    frame[26] = 0xde; frame[35] = 0xad;
+    wa::Ticket tkt{42, 7, wa::Kind::Network};
+    const uint32_t rate = rate_v2::modOfdm | rate_v2::antAb;
+
+    assert(txq.submit(pci, tkt, frame, sizeof(frame), rate, tx_flags::cmdRate, 999111u) == wa::Offer::Queued);
+    assert(txq.pending() == 1 && !txq.empty());
+    assert(pci.writes.size() == 1 && pci.writes[0].queueId == 1);
+
+    const auto &raw = pci.writes[0].bytes;
+    assert(raw.size() == sizeof(CmdHeader) + sizeof(TxCmdV12) + sizeof(frame) + 2u);
+    CmdHeader hdr{};
+    TxCmdV12 cmd{};
+    memcpy(&hdr, raw.data(), sizeof(hdr));
+    memcpy(&cmd, raw.data() + sizeof(hdr), sizeof(cmd));
+    assert(hdr.cmd == data_cmd::txCmd && hdr.groupId == cmdGroupLegacy);
+    assert(cmd.len == sizeof(frame) && cmd.flags == tx_flags::cmdRate);
+    assert(cmd.offloadAssist == ((13u << tx_offload::mhSizeShift) | tx_offload::padBit));
+    assert(cmd.rateNFlags == rate && cmd.driverTimestamp == 999111u);
+    const uint8_t *txBody = raw.data() + sizeof(hdr) + sizeof(cmd);
+    assert(memcmp(txBody, frame, 26) == 0);
+    assert(txBody[26] == 0 && txBody[27] == 0);
+    assert(memcmp(txBody + 28, frame + 26, sizeof(frame) - 26) == 0);
+
+    // Deliver matching TX_RSP v9 with TX_STATUS_SUCCESS.
+    TxRespV9 rsp{};
+    rsp.frameCount = 1;
+    rsp.txQueue = 1;
+    rsp.status.status = tx_status::success;
+    rsp.status.sequence = hdr.sequence;
+    RxMessage msg{cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence, false, false,
+                  reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp)};
+    wa::Ticket doneTkt{};
+    wa::TxResult res = wa::TxResult::Reclaimed;
+    assert(txq.complete(msg, doneTkt, res));
+    assert(doneTkt.owner == 42 && doneTkt.serial == 7 && res == wa::TxResult::Confirmed);
+    assert(txq.empty());
+
+    // Duplicate completion must be rejected.
+    assert(!txq.complete(msg, doneTkt, res));
+
+    // Failure status maps to TxResult::Failed.
+    wa::Ticket tkt2{42, 8, wa::Kind::Auth};
+    assert(txq.submit(pci, tkt2, frame, sizeof(frame), rate, tx_flags::cmdRate) == wa::Offer::Queued);
+    CmdHeader hdr2{};
+    memcpy(&hdr2, pci.writes[1].bytes.data(), sizeof(hdr2));
+    rsp.status.status = 0x86; // TX_STATUS_FAIL_LONG_LIMIT
+    rsp.status.sequence = hdr2.sequence;
+    msg.sequence = hdr2.sequence;
+    assert(txq.complete(msg, doneTkt, res));
+    assert(doneTkt.serial == 8 && res == wa::TxResult::Failed);
+
+    txq.reset();
+    assert(dma.liveCount() == 0);
+}
+
+void testUmacScannerV18() {
+    SimDma dma;
+    SimDataPci pci(dma);
+    CommandRing ring(dma, 0);
+    assert(ring.init());
+    pci.attachQueue(0, ring.dmaAddr(), CommandRing::capacity);
+
+    wa::Region region{};
+    region.count = 3;
+    region.rules[0] = {1, 40, true, false, false};
+    region.rules[1] = {36, 40, true, false, false};
+    region.rules[2] = {52, 40, true, false, true}; // DFS -> passive
+
+    wa::ScanPlan plan{};
+    plan.method = wa::ScanMethod::Active;
+    plan.specified = 1;
+    plan.channels[1] = 2;
+    plan.channels[36] = 2;
+    plan.channels[52] = 1;
+    plan.count = 1;
+    plan.targets[0][0] = 6;
+    memcpy(plan.targets[0] + 1, "TestAP", 6);
+
+    const wa::MacAddress mac{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x09}};
+    UmacScanner scanner(pci, ring);
+    uint16_t seq = 0;
+    assert(scanner.start(77, plan, region, mac, seq) == wa::Submission::Accepted);
+    assert(scanner.isRunning() && scanner.owner() == 77);
+    assert(ring.acknowledge(seq));
+    assert(pci.writes.size() == 1);
+
+    const auto &raw = pci.writes[0].bytes;
+    CmdHeaderWide wh{};
+    memcpy(&wh, raw.data(), sizeof(wh));
+    assert(wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac &&
+           wh.version == scan_cmd::scanReqUmacVer && wh.length == sizeof(ScanReqUmacV18));
+
+    ScanReqUmacV18 req{};
+    memcpy(&req, raw.data() + sizeof(wh), sizeof(req));
+    assert(req.uid == scanner.uid());
+    assert((req.scanParams.generalParams.flags & scan_flags_v2::passAll) != 0);
+    assert(req.scanParams.channelParams.count == 3);
+    assert(req.scanParams.channelParams.channelConfig[0].channelNum == 1);
+    assert((req.scanParams.channelParams.channelConfig[0].flags >> chanCfgFlagsBandPos) == phy_band::ghz24);
+    assert(req.scanParams.channelParams.channelConfig[1].channelNum == 36);
+    assert((req.scanParams.channelParams.channelConfig[1].flags >> chanCfgFlagsBandPos) == phy_band::ghz5);
+    assert(req.scanParams.probeParams.directScan[0].len == 6);
+    assert(memcmp(req.scanParams.probeParams.directScan[0].ssid, "TestAP", 6) == 0);
+
+    // Concurrent scan must be refused.
+    assert(scanner.start(78, plan, region, mac, seq) == wa::Submission::Refused);
+
+    // Cancel sends SCAN_ABORT_UMAC v1 with matching uid.
+    uint16_t abortSeq = 0;
+    assert(scanner.cancel(abortSeq));
+    assert(ring.acknowledge(abortSeq));
+    assert(pci.writes.size() == 2);
+    CmdHeaderWide awh{};
+    memcpy(&awh, pci.writes[1].bytes.data(), sizeof(awh));
+    assert(awh.groupId == scan_cmd::grpLong && awh.cmd == scan_cmd::scanAbortUmac &&
+           awh.version == scan_cmd::scanAbortUmacVer && awh.length == sizeof(ScanAbortUmac));
+    ScanAbortUmac ab{};
+    memcpy(&ab, pci.writes[1].bytes.data() + sizeof(awh), sizeof(ab));
+    assert(ab.uid == scanner.uid());
+
+    // Stale/wrong-UID SCAN_COMPLETE_UMAC must be ignored while scan remains running.
+    ScanCompleteUmac wrongComp{};
+    wrongComp.uid = scanner.uid() + 99u;
+    wrongComp.status = 0;
+    RxMessage wrongMsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit, true, false,
+                       reinterpret_cast<const uint8_t *>(&wrongComp), sizeof(wrongComp)};
+    uint64_t doneOwner = 0;
+    bool wasAborted = false;
+    assert(!scanner.completeNotification(wrongMsg, doneOwner, wasAborted));
+    assert(scanner.isRunning());
+
+    // Deliver matching SCAN_COMPLETE_UMAC notification (status=1 -> aborted).
+    ScanCompleteUmac comp{};
+    comp.uid = scanner.uid();
+    comp.status = 1;
+    RxMessage compMsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit, true, false,
+                      reinterpret_cast<const uint8_t *>(&comp), sizeof(comp)};
+    assert(scanner.completeNotification(compMsg, doneOwner, wasAborted));
+    assert(doneOwner == 77 && wasAborted && !scanner.isRunning());
+
+    ring.reset();
+    assert(dma.liveCount() == 0);
+}
+
+} // namespace
+
+int main() {
+    testRxMpduAndGp2Clock();
+    testTxQueueGen3();
+    testUmacScannerV18();
+    printf("BE200 c110 RX MPDU + GP2 Clock + Gen3 TX_CMD v12 + UMAC Scan v18 simulation passed\n");
+    return 0;
+}

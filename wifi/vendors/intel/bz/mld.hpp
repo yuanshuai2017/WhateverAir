@@ -1,0 +1,364 @@
+#pragma once
+
+#include "bridge/channel.hpp"
+#include "bridge/port.hpp"
+#include "bridge/rate.hpp"
+#include "transport.hpp"
+#include <stdint.h>
+
+namespace wa::intel::bz {
+
+// Command groups, opcodes, and c110-verified command versions (from c110.ucode TLV 48 & Linux iwlmld).
+namespace mld_cmd {
+constexpr uint8_t grpLong = 0x01;
+constexpr uint8_t grpMacConf = 0x03;
+constexpr uint8_t grpDataPath = 0x05;
+
+constexpr uint8_t phyContext = 0x08;     // grpLong, ver 6
+constexpr uint8_t phyContextVer = 6;
+
+constexpr uint8_t macConfig = 0x08;      // grpMacConf, ver 4
+constexpr uint8_t macConfigVer = 4;
+
+constexpr uint8_t linkConfig = 0x09;     // grpMacConf, ver 9
+constexpr uint8_t linkConfigVer = 9;
+
+constexpr uint8_t staConfig = 0x0a;      // grpMacConf, ver 4
+constexpr uint8_t staConfigVer = 4;
+
+constexpr uint8_t staRemove = 0x0c;      // grpMacConf, ver 1
+constexpr uint8_t staRemoveVer = 1;
+
+constexpr uint8_t secKey = 0x18;         // grpDataPath, ver 2 on c110
+constexpr uint8_t secKeyVer = 2;
+} // namespace mld_cmd
+
+enum class CtxtAction : uint32_t {
+    Invalid = 0,
+    Add = 1,
+    Modify = 2,
+    Remove = 3,
+};
+
+namespace mac_type {
+constexpr uint32_t aux = 1;
+constexpr uint32_t listener = 2;
+constexpr uint32_t ibss = 4;
+constexpr uint32_t bssSta = 5;
+constexpr uint32_t p2pDevice = 6;
+constexpr uint32_t p2pSta = 7;
+constexpr uint32_t go = 8;
+} // namespace mac_type
+
+namespace mac_filter {
+constexpr uint32_t acceptControlAndMgmt = 1u << 1;
+constexpr uint32_t acceptGrp = 1u << 2;
+constexpr uint32_t acceptBeacon = 1u << 3;
+constexpr uint32_t acceptBcastProbeResp = 1u << 4;
+} // namespace mac_filter
+
+namespace link_modify {
+constexpr uint32_t active = 1u << 0;
+constexpr uint32_t ratesInfo = 1u << 1;
+constexpr uint32_t protectFlags = 1u << 2;
+constexpr uint32_t qosParams = 1u << 3;
+constexpr uint32_t beaconTiming = 1u << 4;
+constexpr uint32_t heParams = 1u << 5;
+constexpr uint32_t bssColorDisable = 1u << 6;
+} // namespace link_modify
+
+namespace sta_type {
+constexpr uint32_t link = 0;
+constexpr uint32_t generalPurpose = 1;
+constexpr uint32_t multicast = 2;
+} // namespace sta_type
+
+namespace sec_key_flags {
+constexpr uint32_t cipherCcmp = 0x02u;
+constexpr uint32_t noTx = 0x08u;       // IWL_SEC_KEY_FLAG_NO_TX (STA GTK is RX-only)
+constexpr uint32_t mcastKey = 0x40u;
+} // namespace sec_key_flags
+
+namespace phy_band {
+constexpr uint8_t ghz5 = 0;
+constexpr uint8_t ghz24 = 1;
+constexpr uint8_t ghz6 = 2;
+} // namespace phy_band
+
+namespace phy_width {
+constexpr uint8_t mhz20 = 0;
+constexpr uint8_t mhz40 = 1;
+constexpr uint8_t mhz80 = 2;
+constexpr uint8_t mhz160 = 3;
+} // namespace phy_width
+
+// Packed wire structs matching upstream Linux fw/api/{phy-ctxt.h,mac-cfg.h,mac.h,datapath.h}.
+struct __attribute__((packed)) FwChannelInfo {
+    uint32_t channel;
+    uint8_t band;
+    uint8_t width;
+    uint8_t ctrlPos;
+    uint8_t reserved;
+};
+static_assert(sizeof(FwChannelInfo) == 8);
+
+struct __attribute__((packed)) PhyContextCmd {
+    uint32_t idAndColor;
+    uint32_t action;
+    FwChannelInfo ci;
+    uint32_t lmacId;
+    uint8_t sbbBandwidth;
+    uint8_t sbbCtrlChannelLoc;
+    uint16_t punctureMask;
+    uint32_t dspCfgFlags;
+    uint8_t secondaryCtrlChnlLoc;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(PhyContextCmd) == 32);
+
+struct __attribute__((packed)) MacWifiGenSupport {
+    uint8_t heSupport;
+    uint8_t heApSupport;
+    uint8_t ehtSupport;
+    uint8_t uhrSupport;
+    uint32_t reserved;
+};
+static_assert(sizeof(MacWifiGenSupport) == 8);
+
+struct __attribute__((packed)) MacClientData {
+    uint8_t isAssoc;
+    uint8_t esrTransitionTimeout;
+    uint16_t mediumSyncDelay;
+    uint16_t assocId;
+    uint16_t reserved1;
+    uint16_t dataPolicy;
+    uint16_t reserved2;
+    uint32_t ctwin;
+};
+static_assert(sizeof(MacClientData) == 16);
+
+struct __attribute__((packed)) MacNanData {
+    struct __attribute__((packed)) {
+        uint8_t addr[6];
+        uint16_t reserved;
+    } ndiAddrs[2];
+    uint32_t ndiAddrsCount;
+};
+static_assert(sizeof(MacNanData) == 20);
+
+struct __attribute__((packed)) MacConfigCmd {
+    uint32_t idAndColor;
+    uint32_t action;
+    uint32_t macType;
+    uint8_t localMldAddr[6];
+    uint16_t reservedForLocalMldAddr;
+    uint32_t filterFlags;
+    MacWifiGenSupport wifiGen;
+    uint32_t nicNotAckEnabled;
+    union {
+        MacClientData client;
+        uint32_t p2pIsDiscExtended;
+        MacNanData nan;
+    };
+};
+static_assert(sizeof(MacConfigCmd) == 56);
+
+struct __attribute__((packed)) AcQos {
+    uint16_t cwMin;
+    uint16_t cwMax;
+    uint8_t aifsn;
+    uint8_t fifosMask;
+    uint16_t edcaTxop;
+};
+static_assert(sizeof(AcQos) == 8);
+
+struct __attribute__((packed)) HeBackoffConf {
+    uint16_t cwMin;
+    uint16_t cwMax;
+    uint16_t aifsn;
+    uint16_t muTime;
+};
+static_assert(sizeof(HeBackoffConf) == 8);
+
+struct __attribute__((packed)) NpcaParams {
+    uint16_t disSubchBmap;
+    uint8_t switchDelay;
+    uint8_t switchBackDelay;
+    uint8_t initialQsrc;
+    uint8_t minDurThreshold;
+    uint8_t flags;
+    uint8_t reserved;
+};
+static_assert(sizeof(NpcaParams) == 8);
+
+struct __attribute__((packed)) LinkConfigCmd {
+    uint32_t action;
+    uint32_t linkId;
+    uint32_t macId;
+    uint32_t phyId;
+    uint8_t localLinkAddr[6];
+    uint16_t reservedForLocalLinkAddr;
+    uint32_t modifyMask;
+    uint32_t active;
+    uint8_t blockTx;
+    uint8_t modifyBandwidth;
+    uint8_t reserved1[2];
+    uint32_t cckRates;
+    uint32_t ofdmRates;
+    uint32_t cckShortPreamble;
+    uint32_t shortSlot;
+    uint32_t protectionFlags;
+    uint32_t qosFlags;
+    AcQos ac[5];
+    uint8_t htcTrigBasedPktExt;
+    uint8_t randAllocEcwmin;
+    uint8_t randAllocEcwmax;
+    uint8_t ndpFdbkBuffThExp;
+    HeBackoffConf trigBasedTxf[4];
+    uint32_t bi;
+    uint32_t dtimInterval;
+    uint16_t punctureMask;
+    uint16_t frameTimeRtsTh;
+    uint32_t flags;
+    uint8_t reserved4[3];
+    uint8_t maxBssidIndicator;
+    uint8_t refBssidAddr[6];
+    uint16_t reservedForRefBssidAddr;
+    uint8_t bssidIndex;
+    uint8_t bssColor;
+    uint8_t specLinkId;
+    uint8_t ulMuDataDisable;
+    uint8_t ibssBssidAddr[6];
+    uint16_t reservedForIbssBssidAddr;
+    NpcaParams npcaParams;
+    AcQos prioEdcaParams;
+    uint32_t reserved3[4];
+};
+static_assert(sizeof(LinkConfigCmd) == 208);
+
+struct __attribute__((packed)) HePktExtV2 {
+    uint8_t qamTh[2][5][2];
+};
+static_assert(sizeof(HePktExtV2) == 20);
+
+struct __attribute__((packed)) StaCfgCmd {
+    uint32_t staId;
+    uint32_t linkMask;
+    uint8_t peerMldAddress[6];
+    uint16_t reservedForPeerMldAddress;
+    uint8_t peerLinkAddress[6];
+    uint16_t reservedForPeerLinkAddress;
+    uint32_t stationType;
+    uint32_t assocId;
+    uint32_t beamformFlags;
+    uint32_t mfp;
+    uint32_t mimo;
+    uint32_t mimoProtection;
+    uint32_t ackEnabled;
+    uint8_t cipDefer;
+    uint8_t eppRobust;
+    uint16_t reserved1;
+    uint32_t txAmpduSpacing;
+    uint32_t txAmpduMaxSize;
+    uint32_t spLength;
+    uint32_t uapsdAcs;
+    HePktExtV2 pktExt;
+    uint32_t htcFlags;
+    uint8_t useLdpcX2Cw;
+    uint8_t useIcf;
+    uint8_t dpsPadTime;
+    uint8_t dpsTransDelay;
+    uint8_t dpsEnabled;
+    uint8_t micPrepPadDelay;
+    uint8_t micComputePadDelay;
+    uint8_t nmiStaId;
+    uint8_t ndiLocalAddr[6];
+    uint8_t reserved[2];
+};
+static_assert(sizeof(StaCfgCmd) == 112);
+
+struct __attribute__((packed)) RemoveStaCmd {
+    uint32_t staId;
+};
+static_assert(sizeof(RemoveStaCmd) == 4);
+
+struct __attribute__((packed)) SecKeyCmd {
+    uint32_t action;
+    union {
+        struct __attribute__((packed)) {
+            uint32_t staMask;
+            uint32_t keyId;
+            uint32_t keyFlags;
+            uint8_t key[32];
+            uint8_t tkipMicRxKey[8];
+            uint8_t tkipMicTxKey[8];
+            uint64_t rxSeq;
+            uint64_t txSeq;
+        } add;
+        struct __attribute__((packed)) {
+            uint32_t staMask;
+            uint32_t keyId;
+            uint32_t keyFlags;
+        } remove;
+    } u;
+};
+static_assert(sizeof(SecKeyCmd) == 80);
+
+// Convert WhateverAir ChannelSpec to Intel MLD FwChannelInfo (band, width, ctrl_pos).
+bool encodeChannelInfo(ChannelSpec spec, FwChannelInfo &out);
+
+// Manages BE200 MLD station control contexts (persistent MAC 0, PHY 0, LINK 0, AP STA 0, CCMP keys).
+class MldController {
+    Pci &pci;
+    CommandRing &cmd;
+
+    MacAddress localMac{};
+    MacAddress apBssid{};
+    ChannelSpec activeChannel{};
+    uint16_t assocId = 0;
+    uint16_t beaconInterval = 100;
+    uint8_t dtimPeriod = 1;
+    bool shortSlot = true;
+    bool macInstalled = false;
+    bool phyInstalled = false;
+    bool linkInstalled = false;
+    bool staInstalled = false;
+    bool associated = false;
+    bool ptkInstalled = false;
+    uint8_t gtkMask = 0;
+
+    bool sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool heEnabled, uint16_t &seq);
+    bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
+    bool sendLink(CtxtAction action, bool active, const Wmm *wmm, uint16_t &seq);
+    bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, uint16_t &seq);
+
+public:
+    MldController(Pci &device, CommandRing &ring) : pci(device), cmd(ring) {}
+    MldController(const MldController &) = delete;
+    MldController &operator=(const MldController &) = delete;
+
+    // Install persistent STA MAC 0 once at boot (kept alive across roams per Linux iwlmld).
+    bool openStationMac(const MacAddress &mac, uint16_t &outSeq);
+    // Rotate MAC 0 (only when disconnected, e.g. Private Wi-Fi Address change).
+    bool changeStationMac(const MacAddress &next, uint16_t &removeSeq, uint16_t &addSeq);
+    // Prepare PHY 0 + LINK 0 + AP STA 0 for authentication/association on target channel.
+    bool prepare(const Profile &ap, ChannelSpec target);
+    // Upgrade LINK 0 / PHY 0 / MAC 0 / STA 0 after association succeeds.
+    bool bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy);
+    // Update active LINK 0 EDCA/WMM contention parameters after beacon WMM changes.
+    bool updateContention(const Wmm &wmm);
+    // Install pairwise (group=false, slot=0) or group (group=true, slot=0..3) CCMP-128 key.
+    bool installKey(bool group, uint8_t slot, const uint8_t *key16);
+    // Disconnect from AP: tear down keys, STA 0, LINK 0, PHY 0, and clear assoc_id while keeping MAC 0 resident.
+    bool clear();
+    // Shutdown: disconnect if needed and remove MAC 0.
+    bool closeStationMac();
+
+    bool hasMac() const { return macInstalled; }
+    bool hasLink() const { return linkInstalled; }
+    bool isAssociated() const { return associated; }
+    const MacAddress &stationMac() const { return localMac; }
+    ChannelSpec channel() const { return activeChannel; }
+};
+
+} // namespace wa::intel::bz
