@@ -22,13 +22,16 @@ constexpr uint32_t fhIntStatus = 0x010;
 constexpr uint32_t reset = 0x020;
 constexpr uint32_t gpCntrl = 0x024;
 constexpr uint32_t hwRev = 0x028;
+constexpr uint32_t funcScratch = 0x02c;
 constexpr uint32_t macAddr0Otp = 0x030;
 constexpr uint32_t macAddr1Otp = 0x034;
 constexpr uint32_t macAddr0Strap = 0x038;
 constexpr uint32_t macAddr1Strap = 0x03c;
+constexpr uint32_t gioReg = 0x03c;
 constexpr uint32_t ucodeDrvGp1Clr = 0x05c;
 constexpr uint32_t mboxSet = 0x088;
 constexpr uint32_t hwRfId = 0x09c;
+constexpr uint32_t macShadowRegCtrl = 0x0a8;
 constexpr uint32_t gioChickenBits = 0x100;
 constexpr uint32_t ctxtInfoAddr = 0x118;
 constexpr uint32_t imlDataAddr = 0x120;
@@ -46,10 +49,18 @@ constexpr uint32_t msixRxIvarAdReg = msixBase + 0x880;
 constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
 
 // Interrupt masks verified against Linux iwl-csr.h (CSR_INI_SET_MASK & msix_{fh,hw}_int_causes).
+constexpr uint32_t intBitAlive = 1u << 0;
+constexpr uint32_t intBitFhRx = 1u << 31;
+constexpr uint32_t intFwLoadMask = intBitAlive | intBitFhRx;
 constexpr uint32_t intInitMask = 0xba0000cfu;
+constexpr uint32_t msixHwAliveBit = 1u << 0;
 constexpr uint32_t msixFhInitMask = 0x002b0001u;
 constexpr uint32_t msixHwInitMask = 0x6a0000efu;
 constexpr uint32_t msixNonAutoClearWord = 0x80808080u;
+constexpr uint32_t hostIntTimeoutDef = 0x40u;
+constexpr uint32_t funcScratchInit = 0x01010101u;
+constexpr uint32_t gioL0sDisabled = 0x00000002u;
+constexpr uint32_t macShadowRegEnable = 0x800fffffu;
 
 // PRPH / GP2 constants from cfg/bz.c and iwl-prph.h.
 constexpr uint32_t umacPrphOffset = 0x300000;

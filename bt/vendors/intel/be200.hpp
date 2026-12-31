@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Intel BE200 (8087:0036, Blazar/GalePeak) USB Bluetooth 2-stage TLV/IML/SFI/DDC loader.
+// Intel BE200 (8087:0036) USB Bluetooth TLV/SFI/DDC loader supporting both single-stage
+// Gale Peak2 (BTINTEL_HWID_GAP = 0x1c, ibt-0291-0291) and 2-stage BlazarI (0x1e).
 // Verified against pinned Linux drivers/bluetooth/{btintel.c,btintel.h,btusb_main.c}.
 namespace bt::intel {
 
@@ -33,6 +34,52 @@ constexpr uint16_t opWriteDdc = 0xfc8b;
 constexpr uint8_t imgBootloader = 0x01;
 constexpr uint8_t imgIml = 0x02;
 constexpr uint8_t imgOperational = 0x03;
+
+constexpr uint8_t hwIdGap = 0x1c;   // Gale Peak2 (BE200 discrete M.2, single-stage)
+constexpr uint8_t hwIdBzru = 0x1d;  // BlazarU
+constexpr uint8_t hwIdBzri = 0x1e;  // BlazarI (2-stage IML)
+constexpr uint8_t hwIdBzriw = 0x22; // BlazarIW
+
+// Reassembles HCI Event packets across USB 1.1 Full Speed 16 B Interrupt IN or 64 B Bulk IN
+// transfers without relying on ZLP termination for max-packet-size multiples.
+struct EventAssembler {
+    uint8_t buf[512]{};
+    unsigned len = 0;
+
+    void reset() { len = 0; }
+
+    bool hasEvent() const {
+        return len >= 2u && len >= 2u + unsigned(buf[1]);
+    }
+
+    bool push(const uint8_t *data, unsigned n) {
+        if (!n) return true;
+        if (!data || n > sizeof(buf) - len) {
+            len = 0;
+            return false;
+        }
+        for (unsigned i = 0; i < n; ++i) buf[len + i] = data[i];
+        len += n;
+        return true;
+    }
+
+    bool pop(uint8_t *out, unsigned &outLen) {
+        if (!hasEvent()) return false;
+        const unsigned pktLen = 2u + unsigned(buf[1]);
+        for (unsigned i = 0; i < pktLen; ++i) out[i] = buf[i];
+        outLen = pktLen;
+        const unsigned rem = len - pktLen;
+        for (unsigned i = 0; i < rem; ++i) buf[i] = buf[pktLen + i];
+        len = rem;
+        return true;
+    }
+};
+
+struct Details {
+    uint8_t hwVariant = 0;
+    uint8_t imgType = 0;
+    uint8_t sbeType = 0;
+};
 
 struct SfiMeta {
     uint32_t bootAddr = 0;
@@ -92,7 +139,8 @@ struct DdcImage {
         size_t pos = 0;
         while (pos < size) {
             const uint8_t len = bytes[pos];
-            if (len < 3 || size - pos < 1u + len) return false;
+            // cmd_plen = len + 1 must fit in HCI parameter length (<= 255) and carry 2B ID + >=1B value.
+            if (len < 3 || len > 254 || size - pos < 1u + len) return false;
             pos += 1u + len;
         }
         return pos == size;
@@ -118,7 +166,8 @@ struct VersionTlv {
     char fwId[32]{};
 
     uint8_t hwVariant() const { return uint8_t((cnviBt >> 16) & 0x3fu); }
-    uint8_t cnviStep() const { return uint8_t((cnviTop >> 16) & 0x0fu); }
+    // INTEL_CNVX_TOP_STEP(cnvx_top) = (((cnvx_top) & 0x0f000000) >> 24) (btintel.h:251).
+    uint8_t cnviStep() const { return uint8_t((cnviTop >> 24) & 0x0fu); }
 };
 
 template<class USB>
@@ -126,6 +175,7 @@ struct IntelBe200 {
     USB &usb;
     Report &r;
     Bundle bundle;
+    Details *details;
 
     bool waitCmdComplete(uint16_t opcode, uint8_t *out, unsigned &outLen, unsigned timeoutMs) {
         const uint64_t until = usb.ms() + timeoutMs;
@@ -210,6 +260,11 @@ struct IntelBe200 {
         }
         r.chip = v.cnviTop & 0xffffu;
         r.revision = v.cnvrTop & 0xffffu;
+        if (details) {
+            details->hwVariant = v.hwVariant();
+            details->imgType = v.imgType;
+            details->sbeType = v.sbeType;
+        }
         return v.imgType == imgBootloader || v.imgType == imgIml || v.imgType == imgOperational;
     }
 
@@ -328,25 +383,43 @@ struct IntelBe200 {
         }
     }
 
-    bool loadDdc() {
-        if (!bundle.ddc.size) return true;
+    // Verified against Linux btintel.c:3093-3159 (btintel_set_dsbr):
+    // Gale Peak2 / BlazarU send 0xFC0A in OP mode over USB; BlazarI / BlazarIW B0 send in IML.
+    bool setDsbr(const VersionTlv &ver) {
+        const uint8_t variant = ver.hwVariant();
+        const bool needGap = (variant == hwIdGap || variant == hwIdBzru) &&
+                             ver.imgType == imgOperational;
+        const bool needBzr = (variant == hwIdBzri || variant == hwIdBzriw) &&
+                             ver.imgType == imgIml && ver.cnviStep() == 0x01u;
+        if (!needGap && !needBzr) return true;
+        r.stage = "dsbr";
+        const uint8_t dsbr[2] = {0x00, 0x00};
+        return hciControl(opSetDsbr, dsbr, sizeof(dsbr));
+    }
+
+    // Verified against Linux btintel.c:455-480,4077-4083:
+    // cmd_plen = fw_ptr[0] + 1, params INCLUDE the leading length byte; DDC failure is non-fatal.
+    void loadDdc() {
+        if (!bundle.ddc.size) return;
         r.stage = "ddc";
         size_t pos = 0;
         while (pos < bundle.ddc.size) {
             const uint8_t len = bundle.ddc.bytes[pos];
-            if (!hciControl(opWriteDdc, bundle.ddc.bytes + pos + 1, len, nullptr, nullptr, 2000)) {
-                return false;
+            if (!hciControl(opWriteDdc, bundle.ddc.bytes + pos, uint8_t(len + 1u), nullptr, nullptr, 2000)) {
+                return;
             }
             pos += 1u + len;
         }
-        return true;
     }
 
     bool setup() {
         r.stage = "image";
         SfiMeta imlMeta{};
         SfiMeta opMeta{};
-        if (!bundle.iml.parse(imlMeta) || !bundle.operational.parse(opMeta) || !bundle.ddc.valid()) {
+        const bool hasIml = bundle.iml.size != 0;
+        if ((hasIml && !bundle.iml.parse(imlMeta)) ||
+            !bundle.operational.parse(opMeta) ||
+            !bundle.ddc.valid()) {
             return false;
         }
 
@@ -363,26 +436,31 @@ struct IntelBe200 {
             }
         } else {
             if (ver.imgType == imgBootloader) {
-                if (!downloadSfi(bundle.iml, ver.sbeType) || !bootImage(imlMeta.bootAddr)) {
-                    return false;
-                }
-                r.stage = "iml-version";
-                if (!readVersionTlv(ver)) return false;
-                if (ver.hwVariant() == 0x1eu && ver.imgType == imgIml && ver.cnviStep() == 0x01u) {
-                    const uint8_t dsbr[2] = {0x00, 0x00};
-                    if (!hciControl(opSetDsbr, dsbr, sizeof(dsbr))) return false;
+                if (ver.hwVariant() >= hwIdBzri) {
+                    if (!hasIml || !downloadSfi(bundle.iml, ver.sbeType) || !bootImage(imlMeta.bootAddr)) {
+                        return false;
+                    }
+                    r.stage = "iml-version";
+                    if (!readVersionTlv(ver)) return false;
+                } else {
+                    if (!downloadSfi(bundle.operational, ver.sbeType) || !bootImage(opMeta.bootAddr)) {
+                        return false;
+                    }
+                    r.stage = "op-version";
+                    if (!readVersionTlv(ver)) return false;
                 }
             }
+            if (!setDsbr(ver)) return false;
             if (ver.imgType == imgIml) {
                 if (!downloadSfi(bundle.operational, ver.sbeType) || !bootImage(opMeta.bootAddr)) {
                     return false;
                 }
-                if (!loadDdc()) return false;
-                r.stage = "op-version";
-                if (!readVersionTlv(ver) || ver.imgType != imgOperational) return false;
             } else if (ver.imgType != imgOperational) {
                 return false;
             }
+            loadDdc();
+            r.stage = "op-version";
+            if (!readVersionTlv(ver) || ver.imgType != imgOperational) return false;
         }
 
         r.stage = "mask";
@@ -395,9 +473,9 @@ struct IntelBe200 {
 };
 
 template<class USB>
-Report load(USB &usb, const Bundle &bundle, const char *off) {
+Report load(USB &usb, const Bundle &bundle, const char *off, Details *details = nullptr) {
     return handoff(usb, off, [&](Report &r) {
-        return IntelBe200<USB>{usb, r, bundle}.setup();
+        return IntelBe200<USB>{usb, r, bundle, details}.setup();
     });
 }
 

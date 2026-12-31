@@ -35,16 +35,28 @@ bool loadEmbeddedUcode(ParsedUcodeStorage &storage, bz::BootImages &out) {
     out.umacCount = storage.raw.umacCount;
     out.paging = storage.paging;
     out.pagingCount = storage.raw.pagingCount;
+    if (storage.raw.phyConfig) out.phyConfig = storage.raw.phyConfig;
+    if (storage.raw.calibFlowTrigger) out.calibFlowTrigger = storage.raw.calibFlowTrigger;
+    if (storage.raw.calibEventTrigger) out.calibEventTrigger = storage.raw.calibEventTrigger;
+    out.embeddedPnvm = storage.raw.embeddedPnvm;
+    out.embeddedPnvmLen = storage.raw.embeddedPnvmLen;
     return true;
 }
 
 bool resolveEmbeddedPnvm(const uint32_t (&skuId)[3], uint16_t macType, uint16_t rfId,
                          PnvmChunks &out) {
     WaBzPnvmPair pair{};
-    if (!wa_bz_select_pnvm(wa_be200_pnvm, waBe200PnvmSize,
-                           skuId[0], skuId[1], skuId[2], macType, rfId, &pair)) {
-        return false;
+    bool found = false;
+    // Prefer PNVM embedded inside c110.ucode (TLV 74) per Linux iwlwifi, falling back to external PNVM.
+    if (out.embeddedBlob && out.embeddedBlobLen) {
+        found = wa_bz_select_pnvm(out.embeddedBlob, out.embeddedBlobLen,
+                                  skuId[0], skuId[1], skuId[2], macType, rfId, &pair) != 0;
     }
+    if (!found) {
+        found = wa_bz_select_pnvm(wa_be200_pnvm, waBe200PnvmSize,
+                                  skuId[0], skuId[1], skuId[2], macType, rfId, &pair) != 0;
+    }
+    if (!found) return false;
     out.chunk0 = pair.chunk0;
     out.len0 = pair.len0;
     out.chunk1 = pair.chunk1;

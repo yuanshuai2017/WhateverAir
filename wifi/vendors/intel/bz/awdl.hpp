@@ -7,23 +7,21 @@
 
 namespace wa::intel::bz {
 
-// BE200 c110 AWDL firmware context IDs (disjoint from Station MAC 0 / PHY 0 / LINK 0 / STA 0 / TXQ 1).
+// BE200 c110 AWDL firmware context IDs (disjoint from Station MAC 0 / PHY 0 / LINK 0 / STA 0).
 namespace awdl_id {
 constexpr uint32_t macId = 2;          // Virtual FW_MAC_TYPE_BSS_STA (type = 5)
 constexpr uint32_t ownPhyId = 2;       // Dedicated PHY for offline or cross-channel MCC
 constexpr uint32_t linkId = 3;         // AWDL link bound to MAC 2
 constexpr uint32_t primaryStaId = 10;  // Single active MLD peer STA (avoids FW ENOMEM 12 deadlock)
-constexpr uint32_t txQueueId = 2;      // Dedicated Gen3 TFH queue for AWDL frames
+constexpr uint32_t auxStaId = 11;      // Internal AUX STA for AWDL announcements / multicast
 constexpr uint16_t maxMpduLen = 3839;  // Matches 4 KiB RX buffer & TLC sweet spot
 } // namespace awdl_id
 
 // Verified directly from c110.ucode TLV 48 (CMD_VERSIONS) & Linux fw/api/{rs.h,datapath.h}.
 namespace awdl_cmd {
 constexpr uint8_t grpDataPath = 0x05;
-constexpr uint8_t tlcConfig = 0x0f;       // TLC_MNG_CONFIG_CMD, ver 6 on c110
-constexpr uint8_t tlcConfigVer = 6;
-constexpr uint8_t rxBaidConfig = 0x16;    // RX_BAID_ALLOCATION_CONFIG_CMD, ver 2 on c110
-constexpr uint8_t rxBaidConfigVer = 2;
+constexpr uint8_t tlcConfig = 0x0f;       // TLC_MNG_CONFIG_CMD (44 B, wire version 0)
+constexpr uint8_t rxBaidConfig = 0x16;    // RX_BAID_ALLOCATION_CONFIG_CMD (16 B, wire version 0)
 } // namespace awdl_cmd
 
 namespace tlc_cw {

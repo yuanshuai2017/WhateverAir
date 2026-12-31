@@ -39,6 +39,11 @@ struct BootImages {
     unsigned umacCount = 0;
     const FirmwareChunk *paging = nullptr;
     unsigned pagingCount = 0;
+    uint32_t phyConfig = 0x00330018u;
+    uint32_t calibFlowTrigger = 0x3d353fffu;
+    uint32_t calibEventTrigger = 0x382252afu;
+    const uint8_t *embeddedPnvm = nullptr;
+    uint32_t embeddedPnvmLen = 0;
 };
 
 struct RingAddrs {
@@ -85,6 +90,7 @@ class Boot {
     BootState state{};
     bool opened = false;
     bool mapped = false;
+    bool msixMode = false;
 
     DmaBlock ctxtInfo{};
     DmaBlock prphScratch{};
@@ -112,7 +118,7 @@ public:
     Boot(const Boot &) = delete;
     Boot &operator=(const Boot &) = delete;
 
-    BootStatus start(const BootImages &images, const RingAddrs &rings);
+    BootStatus start(const BootImages &images, const RingAddrs &rings, bool useMsix = false);
     BootStatus completeAlive(const uint8_t *payload, unsigned len);
     bool stop();
 

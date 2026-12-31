@@ -109,7 +109,7 @@ public:
     bool write32(uint32_t offset, uint32_t value) override {
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
         if (offset == csr::gpCntrl) {
-            if (value & csr::gpSwReset) value &= ~(csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit);
+            if (value & csr::gpSwReset) value &= ~(csr::gpSwReset | csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit);
             else if ((value & (csr::gpBzMacAccessReq | csr::gpMacInit)) == (csr::gpBzMacAccessReq | csr::gpMacInit))
                 value |= csr::gpMacStatus;
             value |= csr::gpHwRfKillSw;
@@ -157,24 +157,14 @@ void hwInjectRxPacket(SimDma &dma, const ContextInfoV2 &ci, const PrphScratch &s
     uint8_t *rxBuf = dma.lookupMut(bd.addr, RxRing::rxBufferBytes);
     assert(rxBuf != nullptr);
 
-    const bool wide = (groupId != cmdGroupLegacy);
-    const uint32_t hdrLen = wide ? sizeof(CmdHeaderWide) : sizeof(CmdHeader);
-    const uint32_t frameLen = hdrLen + payloadLen;
+    // Verified against Linux pcie/rx.c:1508-1545: on BZ/AX210+, ALL RX packets use 4-byte CmdHeader.
+    (void)version;
+    const uint32_t frameLen = sizeof(CmdHeader) + payloadLen;
     uint32_t lenAndFlags = frameLen & rxFrameSizeMask;
     memcpy(rxBuf, &lenAndFlags, 4);
-    if (wide) {
-        CmdHeaderWide wh{};
-        wh.cmd = cmd;
-        wh.groupId = groupId;
-        wh.sequence = seq;
-        wh.length = payloadLen;
-        wh.version = version;
-        memcpy(rxBuf + 4, &wh, sizeof(wh));
-    } else {
-        CmdHeader sh{cmd, groupId, seq};
-        memcpy(rxBuf + 4, &sh, sizeof(sh));
-    }
-    if (payload && payloadLen) memcpy(rxBuf + 4 + hdrLen, payload, payloadLen);
+    CmdHeader sh{cmd, groupId, seq};
+    memcpy(rxBuf + 4, &sh, sizeof(sh));
+    if (payload && payloadLen) memcpy(rxBuf + 4 + sizeof(CmdHeader), payload, payloadLen);
 
     auto *usedBds = dma.lookupMut(ci.mcrBaseAddr, rxRingSize * sizeof(RxCompletionDescBz));
     assert(usedBds != nullptr);
@@ -311,14 +301,39 @@ void testFullPhase1Pipeline() {
     // Hardware sends matching command response over RX ring.
     const uint8_t respBody[4] = {0, 0, 0, 0};
     hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed, hwFree,
-                     0x0c, 0x04, 2, seq, respBody, sizeof(respBody));
+                     0x0c, 0x04, 0, seq, respBody, sizeof(respBody));
     rxLog.clear();
     assert(rxRing.poll(pci, captureCallback, &rxLog) == 1);
-    assert(!rxLog[0].notification && rxLog[0].seq == seq);
+    assert(!rxLog[0].notification && rxLog[0].seq == seq && rxLog[0].payload.size() == sizeof(respBody));
     assert(cmdRing.acknowledge(rxLog[0].seq));
     assert(cmdRing.pending() == 0);
     // Double-ack must fail cleanly.
     assert(!cmdRing.acknowledge(rxLog[0].seq));
+
+    // 4. Legacy group (groupId == 0) HCMD MUST still use 8-byte CmdHeaderWide on BZ Gen3!
+    const uint8_t legacyBody[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+    uint16_t legacySeq = 0;
+    assert(cmdRing.submit(pci, cmdGroupLegacy, 0x6a, 0, legacyBody, sizeof(legacyBody), legacySeq));
+    const auto *tfdRingMem = dma.lookupMut(ci.mtrBaseAddr, 2 * sizeof(TfhTfd));
+    assert(tfdRingMem != nullptr);
+    const auto *tfd1Mem = tfdRingMem + sizeof(TfhTfd);
+    TfhTfd tfd1{};
+    memcpy(&tfd1, tfd1Mem, sizeof(tfd1));
+    assert(tfd1.numTbs == 1 && tfd1.tbs[0].len == sizeof(CmdHeaderWide) + sizeof(legacyBody));
+    const uint8_t *legacyBuf = dma.lookupMut(tfd1.tbs[0].addr, tfd1.tbs[0].len);
+    CmdHeaderWide legacyHdr{};
+    memcpy(&legacyHdr, legacyBuf, sizeof(legacyHdr));
+    assert(legacyHdr.groupId == cmdGroupLegacy && legacyHdr.cmd == 0x6a && legacyHdr.version == 0);
+    assert(legacyHdr.sequence == legacySeq && legacyHdr.length == sizeof(legacyBody));
+    assert(memcmp(legacyBuf + sizeof(legacyHdr), legacyBody, sizeof(legacyBody)) == 0);
+    assert(cmdRing.acknowledge(legacySeq));
+
+    // 5. parseRxPacket must reject FH_RSCSR_FRAME_INVALID (0x55550000).
+    uint8_t invalidPkt[16]{};
+    const uint32_t sentinel = rxFrameInvalid;
+    memcpy(invalidPkt, &sentinel, 4);
+    RxMessage parsedInvalid{};
+    assert(!parseRxPacket(invalidPkt, sizeof(invalidPkt), parsedInvalid));
 
     // Clean teardown must leak zero DMA blocks.
     pnvm.reset();

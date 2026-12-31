@@ -131,12 +131,21 @@ struct __attribute__((packed)) ContextInfoV2 {
 };
 static_assert(sizeof(ContextInfoV2) == 104, "ContextInfoV2 size mismatch");
 
-// Queue ring size encodings for Context Info v2 (TFD_QUEUE_CB_SIZE / RX_QUEUE_CB_SIZE).
-constexpr uint16_t encodeRingCbSize(uint32_t entries) {
-    if (entries < 8 || (entries & (entries - 1)) != 0) return 0;
+// Queue ring size encodings verified against Linux pcie/ctxt-info-v2.c:334-337 & iwl-fh.h:
+// TFD_QUEUE_CB_SIZE(x) = ilog2(x) - 3 (128 -> 4, 256 -> 5).
+constexpr uint16_t encodeTfdCbSize(uint32_t entries) {
+    if (entries < 16 || (entries & (entries - 1)) != 0) return 0;
     uint16_t shift = 0;
     while ((entries >> shift) > 1) ++shift;
     return uint16_t(shift - 3);
+}
+
+// RX_QUEUE_CB_SIZE(x) = ilog2(x) (16 -> 4, 64 -> 6, 512 -> 9).
+constexpr uint16_t encodeRxCbSize(uint32_t entries) {
+    if (entries < 16 || (entries & (entries - 1)) != 0) return 0;
+    uint16_t shift = 0;
+    while ((entries >> shift) > 1) ++shift;
+    return shift;
 }
 
 // Alive notification decoding (UCODE_ALIVE_NTFY_API_S_VER_6 = 144 B, VER_8 = 152 B).

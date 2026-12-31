@@ -55,23 +55,26 @@ public:
 struct CapturedQueueWrite {
     uint32_t queueId;
     uint32_t writePtr;
+    uint16_t bcEntry;
     std::vector<uint8_t> bytes;
 };
 
 class SimDataPci final : public wa::Pci {
     SimDma &dma;
-    uint64_t rings[4]{};
-    uint32_t caps[4]{};
-    uint32_t lastPtr[4]{};
+    uint64_t rings[64]{};
+    uint64_t bcTbls[64]{};
+    uint32_t caps[64]{};
+    uint32_t lastPtr[64]{};
 
 public:
     std::vector<CapturedQueueWrite> writes;
     explicit SimDataPci(SimDma &d) : dma(d) {}
-    void attachQueue(uint32_t qid, uint64_t addr, uint32_t cap) {
-        assert(qid < 4);
+    void attachQueue(uint32_t qid, uint64_t addr, uint32_t cap, uint64_t bcAddr = 0, uint32_t initPtr = 0) {
+        assert(qid < 64);
         rings[qid] = addr;
+        bcTbls[qid] = bcAddr;
         caps[qid] = cap;
-        lastPtr[qid] = 0;
+        lastPtr[qid] = initPtr % cap;
     }
 
     bool open() override { return true; }
@@ -92,7 +95,7 @@ public:
         if (offset == csr::hbusTargWrptr) {
             const uint32_t qid = value >> csr::hbusWrptrQueueShift;
             const uint32_t nextWrite = value & 0xffffu;
-            assert(qid < 4 && rings[qid] != 0);
+            assert(qid < 64 && rings[qid] != 0);
             while (lastPtr[qid] != nextWrite) {
                 const auto *tfdRing = dma.lookup(rings[qid], caps[qid] * sizeof(TfhTfd));
                 assert(tfdRing != nullptr);
@@ -101,7 +104,13 @@ public:
                 assert(tfd.numTbs == 1 && tfd.tbs[0].len >= 4);
                 const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
                 assert(buf != nullptr);
-                CapturedQueueWrite rec{qid, lastPtr[qid], {}};
+                uint16_t bc = 0;
+                if (bcTbls[qid]) {
+                    const auto *bcMem = dma.lookup(bcTbls[qid], TxQueue::bcTblBytes);
+                    assert(bcMem != nullptr);
+                    memcpy(&bc, bcMem + lastPtr[qid] * sizeof(uint16_t), sizeof(bc));
+                }
+                CapturedQueueWrite rec{qid, lastPtr[qid], bc, {}};
                 rec.bytes.assign(buf, buf + tfd.tbs[0].len);
                 writes.push_back(rec);
                 lastPtr[qid] = (lastPtr[qid] + 1u) % caps[qid];
@@ -182,9 +191,9 @@ void testRxMpduAndGp2Clock() {
 void testTxQueueGen3() {
     SimDma dma;
     SimDataPci pci(dma);
-    TxQueue txq(dma, 1);
+    TxQueue txq(dma);
     assert(txq.init());
-    pci.attachQueue(1, txq.dmaAddr(), TxQueue::capacity);
+    assert(txq.bcTblDma() != 0 && !txq.isActive());
 
     uint8_t frame[36]{};
     frame[0] = 0x88; // QoS Data (26-byte MAC header -> 2-byte dword alignment pad)
@@ -193,9 +202,20 @@ void testTxQueueGen3() {
     wa::Ticket tkt{42, 7, wa::Kind::Network};
     const uint32_t rate = rate_v2::modOfdm | rate_v2::antAb;
 
+    // Must refuse TX before firmware assigns dynamic TVQM queue ID via SCD_QUEUE_CONFIG_CMD.
+    assert(txq.submit(pci, tkt, frame, sizeof(frame), rate, tx_flags::cmdRate, 999111u) == wa::Offer::Fault);
+
+    // Activate with TVQM qid=35 (>= 32!) and non-zero initialWritePtr=5.
+    constexpr uint32_t fwQid = 35u;
+    constexpr uint32_t initPtr = 5u;
+    txq.activate(fwQid, initPtr);
+    assert(txq.isActive() && txq.id() == fwQid);
+    pci.attachQueue(fwQid, txq.dmaAddr(), TxQueue::capacity, txq.bcTblDma(), initPtr);
+
     assert(txq.submit(pci, tkt, frame, sizeof(frame), rate, tx_flags::cmdRate, 999111u) == wa::Offer::Queued);
     assert(txq.pending() == 1 && !txq.empty());
-    assert(pci.writes.size() == 1 && pci.writes[0].queueId == 1);
+    assert(pci.writes.size() == 1 && pci.writes[0].queueId == fwQid && pci.writes[0].writePtr == initPtr);
+    assert(pci.writes[0].bcEntry == sizeof(frame));
 
     const auto &raw = pci.writes[0].bytes;
     assert(raw.size() == sizeof(CmdHeader) + sizeof(TxCmdV12) + sizeof(frame) + 2u);
@@ -204,6 +224,7 @@ void testTxQueueGen3() {
     memcpy(&hdr, raw.data(), sizeof(hdr));
     memcpy(&cmd, raw.data() + sizeof(hdr), sizeof(cmd));
     assert(hdr.cmd == data_cmd::txCmd && hdr.groupId == cmdGroupLegacy);
+    assert(hdr.sequence == uint16_t(((fwQid & 0x1fu) << 8) | initPtr));
     assert(cmd.len == sizeof(frame) && cmd.flags == tx_flags::cmdRate);
     assert(cmd.offloadAssist == ((13u << tx_offload::mhSizeShift) | tx_offload::padBit));
     assert(cmd.rateNFlags == rate && cmd.driverTimestamp == 999111u);
@@ -212,10 +233,10 @@ void testTxQueueGen3() {
     assert(txBody[26] == 0 && txBody[27] == 0);
     assert(memcmp(txBody + 28, frame + 26, sizeof(frame) - 26) == 0);
 
-    // Deliver matching TX_RSP v9 with TX_STATUS_SUCCESS.
+    // Deliver matching TX_RSP v9 with TX_STATUS_SUCCESS (and SEQ_RX_FRAME notification=false).
     TxRespV9 rsp{};
     rsp.frameCount = 1;
-    rsp.txQueue = 1;
+    rsp.txQueue = uint16_t(fwQid);
     rsp.status.status = tx_status::success;
     rsp.status.sequence = hdr.sequence;
     RxMessage msg{cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence, false, false,
@@ -229,16 +250,22 @@ void testTxQueueGen3() {
     // Duplicate completion must be rejected.
     assert(!txq.complete(msg, doneTkt, res));
 
-    // Failure status maps to TxResult::Failed.
+    // Failure status maps to TxResult::Failed even when firmware sets SEQ_RX_FRAME (notification=true)!
     wa::Ticket tkt2{42, 8, wa::Kind::Auth};
     assert(txq.submit(pci, tkt2, frame, sizeof(frame), rate, tx_flags::cmdRate) == wa::Offer::Queued);
+    assert(pci.writes[1].writePtr == initPtr + 1u && pci.writes[1].bcEntry == sizeof(frame));
     CmdHeader hdr2{};
     memcpy(&hdr2, pci.writes[1].bytes.data(), sizeof(hdr2));
     rsp.status.status = 0x86; // TX_STATUS_FAIL_LONG_LIMIT
     rsp.status.sequence = hdr2.sequence;
-    msg.sequence = hdr2.sequence;
+    msg.sequence = uint16_t(hdr2.sequence | seqRxNotificationBit);
+    msg.notification = true;
     assert(txq.complete(msg, doneTkt, res));
     assert(doneTkt.serial == 8 && res == wa::TxResult::Failed);
+
+    txq.deactivate();
+    assert(!txq.isActive());
+    assert(txq.submit(pci, tkt2, frame, sizeof(frame), rate, tx_flags::cmdRate) == wa::Offer::Fault);
 
     txq.reset();
     assert(dma.liveCount() == 0);
@@ -279,7 +306,7 @@ void testUmacScannerV18() {
     CmdHeaderWide wh{};
     memcpy(&wh, raw.data(), sizeof(wh));
     assert(wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac &&
-           wh.version == scan_cmd::scanReqUmacVer && wh.length == sizeof(ScanReqUmacV18));
+           wh.version == mld_cmd::wireVersion && wh.length == sizeof(ScanReqUmacV18));
 
     ScanReqUmacV18 req{};
     memcpy(&req, raw.data() + sizeof(wh), sizeof(req));
@@ -304,7 +331,7 @@ void testUmacScannerV18() {
     CmdHeaderWide awh{};
     memcpy(&awh, pci.writes[1].bytes.data(), sizeof(awh));
     assert(awh.groupId == scan_cmd::grpLong && awh.cmd == scan_cmd::scanAbortUmac &&
-           awh.version == scan_cmd::scanAbortUmacVer && awh.length == sizeof(ScanAbortUmac));
+           awh.version == mld_cmd::wireVersion && awh.length == sizeof(ScanAbortUmac));
     ScanAbortUmac ab{};
     memcpy(&ab, pci.writes[1].bytes.data() + sizeof(awh), sizeof(ab));
     assert(ab.uid == scanner.uid());
@@ -319,6 +346,10 @@ void testUmacScannerV18() {
     bool wasAborted = false;
     assert(!scanner.completeNotification(wrongMsg, doneOwner, wasAborted));
     assert(scanner.isRunning());
+
+    // Verify verified opcodes match Linux fw/api/commands.h!
+    assert(data_cmd::rxMpduCmd == 0xc1);
+    assert(scan_cmd::scanCompleteUmac == 0x0f);
 
     // Deliver matching SCAN_COMPLETE_UMAC notification (status=1 -> aborted).
     ScanCompleteUmac comp{};

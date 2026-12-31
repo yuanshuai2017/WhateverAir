@@ -130,6 +130,10 @@ fn main() {
     assert_eq!(img.core_release(), 110);
     assert_eq!(img.build(), 1_179_982_697);
     assert_eq!(img.num_cpus(), 2);
+    assert_eq!(img.phy_config(), 0x0033_0018);
+    assert_eq!(img.calib_flow_trigger(), 0x3d35_3fff);
+    assert_eq!(img.calib_event_trigger(), 0x3822_52af);
+    assert_eq!(img.embedded_pnvm().expect("embedded pnvm").len(), 295_636);
     assert_eq!(img.hw_type(), Some(BE200_HW));
     assert_eq!(img.iml().len(), 13_944);
     assert_eq!(img.paging_mem_size(), 565_248);
@@ -181,10 +185,14 @@ fn main() {
         }
     }
     let mut sink = CountSink(0, 0, 0);
-    let (v_core, v_build, v_iml) = firmware::visit_ucode(&ucode, &mut sink).expect("visit_ucode");
-    assert_eq!(v_core, img.core_release());
-    assert_eq!(v_build, img.build());
-    assert_eq!(v_iml, img.iml());
+    let meta = firmware::visit_ucode(&ucode, &mut sink).expect("visit_ucode");
+    assert_eq!(meta.core_release, img.core_release());
+    assert_eq!(meta.build, img.build());
+    assert_eq!(meta.phy_config, 0x0033_0018);
+    assert_eq!(meta.calib_flow_trigger, 0x3d35_3fff);
+    assert_eq!(meta.calib_event_trigger, 0x3822_52af);
+    assert_eq!(meta.iml, img.iml());
+    assert_eq!(meta.embedded_pnvm, img.embedded_pnvm().unwrap());
     assert_eq!(sink.0, img.lmac_sections().len());
     assert_eq!(sink.1, img.umac_sections().len());
     assert_eq!(sink.2, img.paging_sections().len());

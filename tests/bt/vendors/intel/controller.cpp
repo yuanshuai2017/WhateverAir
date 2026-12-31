@@ -1,7 +1,10 @@
-// Independent simulated Intel BE200 (8087:0036, Blazar/GalePeak) USB Bluetooth controller
-// testing 2-stage Bootloader -> IML -> Operational SFI download (ECDSA & RSA), Bulk OUT/IN
-// 0xFC09 framing, 0xFC01 Bootup (no Command Complete), 0xFC8B DDC, 0xFC52 event mask,
-// resident-firmware skip, -wbtoff disable, and negative error handling on real ibt-0190-0291 files.
+// Independent simulated Intel BE200 (8087:0036) USB Bluetooth controller testing:
+// - Single-stage Gale Peak2 (BTINTEL_HWID_GAP = 0x1c) on real ibt-0291-0291.{sfi,ddc} (ECDSA & RSA)
+// - Two-stage BlazarI (BTINTEL_HWID_BZRI = 0x1e, B0 step) on real ibt-0190-0291-{iml,usb}.sfi + usb.ddc
+// - Exact 0xFC8B Write_DDC wire format (cmd_plen = len + 1, leading length byte INCLUDED) and non-fatal failure
+// - Exact 0xFC0A SetDSBR timing (OP mode for Gale Peak2 0x1c, IML B0 step>>24 for BlazarI 0x1e)
+// - EventAssembler USB 1.1 Full Speed 16 B Interrupt IN & 64 B Bulk IN reassembly (split, no-ZLP, concatenated)
+// - Resident-firmware skip, -wbtoff disable, and negative error handling.
 #include "bt/vendors/intel/be200.hpp"
 #include <assert.h>
 #include <deque>
@@ -34,27 +37,29 @@ public:
 
     Stage stage = Bootloader;
     uint8_t sbeType = 1; // 1 = ECDSA, 0 = RSA
-    uint8_t hwVariant = 0x1e; // BlazarI
-    uint32_t cnviTop = 0x00000900u;
-    uint32_t cnvrTop = 0x00000910u;
+    uint8_t hwVariant = 0x1c; // Gale Peak2 (BE200 discrete M.2)
+    uint32_t cnviTop = 0x02000910u; // Gale Peak2 C0 (step=2 at bits [27:24], type=0x910)
+    uint32_t cnvrTop = 0x02000910u; // Filmore2 C0
+    uint8_t residentBuild[3] = {215, 44, 26};
     bool openFlag = false;
     bool configuredFlag = false;
     bool closedFlag = false;
     bool failSecureSendResult = false;
     bool resultBeforeComplete = false;
     bool dropBootupEvent = false;
+    bool failDdc = false;
     uint64_t clockMs = 1000;
 
     std::vector<uint8_t> expectedImlRaw;
     std::vector<uint8_t> expectedOpRaw;
     std::vector<uint8_t> expectedImlPayload;
     std::vector<uint8_t> expectedOpPayload;
-    std::vector<uint8_t> expectedDdc;
     std::vector<uint8_t> receivedHeader[4];
     std::vector<uint8_t> receivedData;
     std::vector<uint8_t> receivedDdc;
     unsigned secureSendChunks = 0;
     unsigned dsbrCount = 0;
+    Stage dsbrStage = Bootloader;
     unsigned eventMaskCount = 0;
     unsigned resetCount = 0;
     uint32_t lastBootAddr = 0;
@@ -70,6 +75,8 @@ public:
     void publish(const Report &r) { published = r; }
     uint64_t ms() const { return clockMs; }
     void delay(unsigned d) { clockMs += d; }
+
+    bool twoStage() const { return hwVariant >= 0x1eu; }
 
     static void pushCmdComplete(std::deque<std::vector<uint8_t>> &q, uint16_t opcode,
                                 uint8_t status, const std::vector<uint8_t> &extra = {}) {
@@ -95,18 +102,30 @@ public:
         std::vector<uint8_t> out;
         const uint32_t cnviBt = (uint32_t(hwVariant) << 16) | (0x37u << 8);
         const uint8_t imgType = uint8_t(stage);
-        const uint8_t minFw[3] = {143, 41, 26};
         appendTlv(out, 0x10, &cnviTop, 4);
         appendTlv(out, 0x11, &cnvrTop, 4);
         appendTlv(out, 0x12, &cnviBt, 4);
         appendTlv(out, 0x1c, &imgType, 1);
-        appendTlv(out, 0x2d, minFw, 3);
+        appendTlv(out, 0x2d, residentBuild, 3);
         appendTlv(out, 0x2f, &sbeType, 1);
-        if (stage != Bootloader) {
+        if (twoStage() && stage != Bootloader) {
             const char fwId[3] = {'u', 's', 'b'};
             appendTlv(out, 0x50, fwId, 3);
         }
         return out;
+    }
+
+    void verifyDownloadedImage(const std::vector<uint8_t> &raw, const std::vector<uint8_t> &payload) const {
+        if (sbeType == 0) {
+            assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data(), 128) == 0);
+            assert(receivedHeader[3].size() == 256 && memcmp(receivedHeader[3].data(), raw.data() + 128, 256) == 0);
+            assert(receivedHeader[2].size() == 256 && memcmp(receivedHeader[2].data(), raw.data() + 388, 256) == 0);
+        } else {
+            assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data() + 644, 128) == 0);
+            assert(receivedHeader[3].size() == 96 && memcmp(receivedHeader[3].data(), raw.data() + 644 + 128, 96) == 0);
+            assert(receivedHeader[2].size() == 96 && memcmp(receivedHeader[2].data(), raw.data() + 644 + 224, 96) == 0);
+        }
+        assert(receivedData == payload);
     }
 
     bool command(uint8_t *p, uint16_t n, unsigned) {
@@ -126,32 +145,14 @@ public:
             assert(p[3] == 0x00 && p[4] == 0x01 && p[5] == 0x00 && p[6] == 0x01);
             lastBootAddr = le32(p + 7);
             ++resetCount;
-            if (stage == Bootloader) {
-                const auto &raw = expectedImlRaw;
-                if (sbeType == 0) {
-                    assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data(), 128) == 0);
-                    assert(receivedHeader[3].size() == 256 && memcmp(receivedHeader[3].data(), raw.data() + 128, 256) == 0);
-                    assert(receivedHeader[2].size() == 256 && memcmp(receivedHeader[2].data(), raw.data() + 388, 256) == 0);
-                } else {
-                    assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data() + 644, 128) == 0);
-                    assert(receivedHeader[3].size() == 96 && memcmp(receivedHeader[3].data(), raw.data() + 644 + 128, 96) == 0);
-                    assert(receivedHeader[2].size() == 96 && memcmp(receivedHeader[2].data(), raw.data() + 644 + 224, 96) == 0);
-                }
-                assert(receivedData == expectedImlPayload);
+            if (stage == Bootloader && twoStage()) {
+                verifyDownloadedImage(expectedImlRaw, expectedImlPayload);
                 stage = Iml;
-            } else if (stage == Iml) {
-                const auto &raw = expectedOpRaw;
-                if (sbeType == 0) {
-                    assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data(), 128) == 0);
-                    assert(receivedHeader[3].size() == 256 && memcmp(receivedHeader[3].data(), raw.data() + 128, 256) == 0);
-                    assert(receivedHeader[2].size() == 256 && memcmp(receivedHeader[2].data(), raw.data() + 388, 256) == 0);
-                } else {
-                    assert(receivedHeader[0].size() == 128 && memcmp(receivedHeader[0].data(), raw.data() + 644, 128) == 0);
-                    assert(receivedHeader[3].size() == 96 && memcmp(receivedHeader[3].data(), raw.data() + 644 + 128, 96) == 0);
-                    assert(receivedHeader[2].size() == 96 && memcmp(receivedHeader[2].data(), raw.data() + 644 + 224, 96) == 0);
-                }
-                assert(receivedData == expectedOpPayload);
+            } else if ((stage == Bootloader && !twoStage()) || stage == Iml) {
+                verifyDownloadedImage(expectedOpRaw, expectedOpPayload);
                 stage = Operational;
+            } else {
+                assert(false && "unexpected 0xFC01 in operational mode");
             }
             receivedData.clear();
             for (auto &h : receivedHeader) h.clear();
@@ -161,16 +162,19 @@ public:
             return true;
         }
         if (op == 0xfc0a) {
-            assert(p[2] == 2);
+            assert(p[2] == 2 && p[3] == 0x00 && p[4] == 0x00);
             ++dsbrCount;
+            dsbrStage = stage;
             pushCmdComplete(intrEvents, op, 0x00);
             return true;
         }
         if (op == 0xfc8b) {
+            // Verified against Linux btintel.c:455-470: cmd_plen = fw_ptr[0] + 1,
+            // params start AT fw_ptr (INCLUDING the leading length byte p[3]!).
             assert(stage == Operational);
-            receivedDdc.push_back(p[2]);
+            assert(p[2] >= 4 && p[2] == p[3] + 1u);
             receivedDdc.insert(receivedDdc.end(), p + 3, p + 3 + p[2]);
-            pushCmdComplete(intrEvents, op, 0x00);
+            pushCmdComplete(intrEvents, op, failDdc ? 0x12 : 0x00);
             return true;
         }
         if (op == 0xfc52) {
@@ -210,7 +214,7 @@ public:
         } else {
             receivedHeader[fragType].insert(receivedHeader[fragType].end(), p + 4, p + 4 + fragLen);
         }
-        const auto &target = (stage == Bootloader) ? expectedImlPayload : expectedOpPayload;
+        const auto &target = (stage == Bootloader && twoStage()) ? expectedImlPayload : expectedOpPayload;
         const bool finished = (fragType == 0x01 && receivedData.size() == target.size());
         const uint8_t res = failSecureSendResult ? 0x01 : 0x00;
         if (finished && resultBeforeComplete) {
@@ -218,7 +222,6 @@ public:
         }
         pushCmdComplete(bulkEvents, op, 0x00);
         if (finished && !resultBeforeComplete) {
-            // Emit Intel Secure Send Result vendor event (0xFF, sub-event 0x06) on Bulk IN!
             bulkEvents.push_back({0xff, 0x05, 0x06, res, 0x09, 0xfc, res});
         }
         return true;
@@ -251,115 +254,230 @@ public:
     }
 };
 
+void testEventAssembler() {
+    EventAssembler a;
+    uint8_t out[257]{};
+    unsigned outLen = 0;
+
+    // 1. Split 75-byte HCI event across USB 1.1 Full Speed 16-byte Interrupt IN packets (16+16+16+16+11).
+    std::vector<uint8_t> ev75(75);
+    ev75[0] = 0x0e;
+    ev75[1] = 73;
+    for (size_t i = 2; i < ev75.size(); ++i) ev75[i] = uint8_t(i ^ 0x5au);
+    for (size_t off = 0; off < ev75.size(); off += 16) {
+        const unsigned chunk = unsigned((ev75.size() - off) > 16 ? 16 : (ev75.size() - off));
+        assert(a.push(ev75.data() + off, chunk));
+        if (off + chunk < ev75.size()) {
+            assert(!a.hasEvent());
+            assert(!a.pop(out, outLen));
+        }
+    }
+    assert(a.hasEvent() && a.pop(out, outLen));
+    assert(outLen == 75 && memcmp(out, ev75.data(), 75) == 0);
+    assert(!a.hasEvent());
+
+    // 2. Exact 64-byte event across four 16-byte Interrupt IN packets with NO ZLP!
+    std::vector<uint8_t> ev64(64);
+    ev64[0] = 0x0e;
+    ev64[1] = 62;
+    for (size_t i = 2; i < ev64.size(); ++i) ev64[i] = uint8_t(i + 7);
+    for (size_t off = 0; off < 64; off += 16) {
+        assert(a.push(ev64.data() + off, 16));
+    }
+    assert(a.hasEvent() && a.pop(out, outLen));
+    assert(outLen == 64 && memcmp(out, ev64.data(), 64) == 0);
+
+    // 3. Exact 64-byte event in single 64-byte Bulk IN packet with NO ZLP!
+    assert(a.push(ev64.data(), 64));
+    assert(a.pop(out, outLen) && outLen == 64 && memcmp(out, ev64.data(), 64) == 0);
+
+    // 4. Two concatenated events in one transfer (7 B Command Complete + 7 B Secure Send Result).
+    const uint8_t concat[14] = {
+        0x0e, 0x05, 0x01, 0x09, 0xfc, 0x00, 0x00,
+        0xff, 0x05, 0x06, 0x00, 0x09, 0xfc, 0x00,
+    };
+    assert(a.push(concat, 14));
+    assert(a.pop(out, outLen) && outLen == 7 && memcmp(out, concat, 7) == 0);
+    assert(a.hasEvent());
+    assert(a.pop(out, outLen) && outLen == 7 && memcmp(out, concat + 7, 7) == 0);
+    assert(!a.hasEvent());
+
+    // 5. Split + concatenated across chunk boundary (5 B + 9 B -> two 7 B events) + zero-length packet.
+    assert(a.push(nullptr, 0));
+    assert(a.push(concat, 5) && !a.pop(out, outLen));
+    assert(a.push(concat + 5, 9));
+    assert(a.pop(out, outLen) && outLen == 7 && memcmp(out, concat, 7) == 0);
+    assert(a.pop(out, outLen) && outLen == 7 && memcmp(out, concat + 7, 7) == 0);
+
+    // 6. Buffer overflow (> 512 B) must fail cleanly and reset.
+    std::vector<uint8_t> big(300, 0xff);
+    assert(a.push(big.data(), 300));
+    assert(!a.push(big.data(), 300));
+    assert(!a.hasEvent());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    assert(argc == 4 && "usage: bt-intel-test <iml.sfi> <usb.sfi> <usb.ddc>");
-    const auto iml = readFile(argv[1]);
-    const auto op = readFile(argv[2]);
-    const auto ddc = readFile(argv[3]);
-    const Bundle bundle{{iml.data(), iml.size()}, {op.data(), op.size()}, {ddc.data(), ddc.size()}};
+    assert(argc == 6 && "usage: bt-intel-test <gap.sfi> <gap.ddc> <bzri-iml.sfi> <bzri-op.sfi> <bzri.ddc>");
+    const auto gapOp = readFile(argv[1]);
+    const auto gapDdc = readFile(argv[2]);
+    const auto bzriIml = readFile(argv[3]);
+    const auto bzriOp = readFile(argv[4]);
+    const auto bzriDdc = readFile(argv[5]);
 
-    // 1. Full 2-stage Bootloader -> IML -> Operational (ECDSA sbeType=1) on real ibt-0190-0291 files.
+    const Bundle gapBundle{{nullptr, 0}, {gapOp.data(), gapOp.size()}, {gapDdc.data(), gapDdc.size()}};
+    const Bundle bzriBundle{{bzriIml.data(), bzriIml.size()}, {bzriOp.data(), bzriOp.size()}, {bzriDdc.data(), bzriDdc.size()}};
+
+    // 0. USB 1.1 Full Speed Interrupt IN / Bulk IN event reassembly.
+    testEventAssembler();
+
+    // 1. Gale Peak2 (0x1c, discrete BE200 8087:0036) single-stage ECDSA on real ibt-0291-0291.{sfi,ddc}.
     {
         SimIntelUsb usb;
+        usb.hwVariant = 0x1c;
         usb.sbeType = 1;
-        usb.expectedImlRaw = iml;
-        usb.expectedOpRaw = op;
-        usb.expectedImlPayload.assign(iml.begin() + sfiPayloadOffset, iml.end());
-        usb.expectedOpPayload.assign(op.begin() + sfiPayloadOffset, op.end());
-        usb.expectedDdc = ddc;
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
 
-        const Report r = load(usb, bundle, nullptr);
+        Details details{};
+        const Report r = load(usb, gapBundle, nullptr, &details);
+        assert(r.loaded && strcmp(r.stage, "ready") == 0);
+        assert(usb.closedFlag && usb.stage == SimIntelUsb::Operational);
+        assert(r.resets == 1 && r.blocks > 3800 && r.skipped == 0);
+        assert(usb.lastBootAddr == 0x00100800u);
+        assert(usb.dsbrCount == 1 && usb.dsbrStage == SimIntelUsb::Operational);
+        assert(usb.receivedDdc == gapDdc && usb.eventMaskCount == 1);
+        assert(details.hwVariant == 0x1c && details.imgType == imgOperational && details.sbeType == 1);
+    }
+
+    // 2. Gale Peak2 (0x1c) single-stage RSA (sbeType=0) on real ibt-0291-0291.sfi.
+    {
+        SimIntelUsb usb;
+        usb.hwVariant = 0x1c;
+        usb.sbeType = 0;
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
+
+        const Report r = load(usb, gapBundle, nullptr);
+        assert(r.loaded && r.resets == 1 && usb.dsbrCount == 1 && usb.stage == SimIntelUsb::Operational);
+        assert(usb.receivedDdc == gapDdc);
+    }
+
+    // 3. Gale Peak2 (0x1c) non-fatal DDC write failure still completes setup cleanly (matches btintel.c:4083).
+    {
+        SimIntelUsb usb;
+        usb.hwVariant = 0x1c;
+        usb.sbeType = 1;
+        usb.failDdc = true;
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
+
+        const Report r = load(usb, gapBundle, nullptr);
+        assert(r.loaded && strcmp(r.stage, "ready") == 0 && usb.eventMaskCount == 1);
+    }
+
+    // 4. BlazarI (0x1e, B0 step at cnviTop bits [27:24]) 2-stage ECDSA & RSA on real ibt-0190-0291 files.
+    for (uint8_t sbe : {uint8_t(1), uint8_t(0)}) {
+        SimIntelUsb usb;
+        usb.hwVariant = 0x1e;
+        usb.cnviTop = 0x01000900u; // B0 step=1 at bits [27:24] -> must trigger DSBR in IML!
+        usb.cnvrTop = 0x02000910u;
+        usb.sbeType = sbe;
+        usb.expectedImlRaw = bzriIml;
+        usb.expectedOpRaw = bzriOp;
+        usb.expectedImlPayload.assign(bzriIml.begin() + sfiPayloadOffset, bzriIml.end());
+        usb.expectedOpPayload.assign(bzriOp.begin() + sfiPayloadOffset, bzriOp.end());
+
+        const Report r = load(usb, bzriBundle, nullptr);
         assert(r.loaded && strcmp(r.stage, "ready") == 0);
         assert(usb.closedFlag && usb.stage == SimIntelUsb::Operational);
         assert(r.resets == 2 && r.blocks > 3500 && r.skipped == 0);
         assert(usb.lastBootAddr == 0x10000800u);
-        assert(usb.receivedDdc == ddc && usb.eventMaskCount == 1);
+        assert(usb.dsbrCount == 1 && usb.dsbrStage == SimIntelUsb::Iml);
+        assert(usb.receivedDdc == bzriDdc && usb.eventMaskCount == 1);
     }
 
-    // 2. Full 2-stage Bootloader -> IML -> Operational (RSA sbeType=0) verifies RSA header path!
+    // 5. BlazarI (0x1e) without an IML image must fail cleanly.
     {
         SimIntelUsb usb;
-        usb.sbeType = 0;
-        usb.expectedImlRaw = iml;
-        usb.expectedOpRaw = op;
-        usb.expectedImlPayload.assign(iml.begin() + sfiPayloadOffset, iml.end());
-        usb.expectedOpPayload.assign(op.begin() + sfiPayloadOffset, op.end());
-        usb.expectedDdc = ddc;
-
-        const Report r = load(usb, bundle, nullptr);
-        assert(r.loaded && r.resets == 2 && usb.stage == SimIntelUsb::Operational);
+        usb.hwVariant = 0x1e;
+        const Report r = load(usb, gapBundle, nullptr);
+        assert(!r.loaded && usb.closedFlag);
     }
 
-    // 3. Resident operational firmware already matching version skips download cleanly!
+    // 6. Resident operational firmware already matching ibt-0291-0291 (215.44.26) skips download cleanly!
     {
         SimIntelUsb usb;
         usb.stage = SimIntelUsb::Operational;
-        const Report r = load(usb, bundle, nullptr);
+        const Report r = load(usb, gapBundle, nullptr);
         assert(r.loaded && r.blocks == 0 && r.resets == 0 && r.skipped == 1 && usb.eventMaskCount == 1);
     }
 
-    // 4. -wbtoff boot arg disables loading without touching USB!
+    // 7. -wbtoff boot arg disables loading without touching USB!
     {
         SimIntelUsb usb;
-        const Report r = load(usb, bundle, "-wbtoff");
+        const Report r = load(usb, gapBundle, "-wbtoff");
         assert(!r.loaded && strcmp(r.stage, "-wbtoff") == 0 && !usb.openFlag && !usb.closedFlag);
     }
 
-    // 5. Negative tests: failed Secure Send Result (after & before 0x0E), missing Bootup event, corrupted SFI, bad DDC.
+    // 8. Negative tests: failed Secure Send Result (after & before 0x0E), missing Bootup, bad SFI, bad DDC.
     {
         SimIntelUsb usb;
-        usb.expectedImlRaw = iml;
-        usb.expectedOpRaw = op;
-        usb.expectedImlPayload.assign(iml.begin() + sfiPayloadOffset, iml.end());
-        usb.expectedOpPayload.assign(op.begin() + sfiPayloadOffset, op.end());
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
         usb.failSecureSendResult = true;
-        const Report r = load(usb, bundle, nullptr);
+        const Report r = load(usb, gapBundle, nullptr);
         assert(!r.loaded && r.resets == 0 && usb.closedFlag);
     }
     {
         SimIntelUsb usb;
-        usb.expectedImlRaw = iml;
-        usb.expectedOpRaw = op;
-        usb.expectedImlPayload.assign(iml.begin() + sfiPayloadOffset, iml.end());
-        usb.expectedOpPayload.assign(op.begin() + sfiPayloadOffset, op.end());
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
         usb.failSecureSendResult = true;
         usb.resultBeforeComplete = true;
-        const Report r = load(usb, bundle, nullptr);
+        const Report r = load(usb, gapBundle, nullptr);
         assert(!r.loaded && r.resets == 0 && usb.closedFlag);
     }
     {
         SimIntelUsb usb;
-        usb.expectedImlRaw = iml;
-        usb.expectedImlPayload.assign(iml.begin() + sfiPayloadOffset, iml.end());
+        usb.expectedOpRaw = gapOp;
+        usb.expectedOpPayload.assign(gapOp.begin() + sfiPayloadOffset, gapOp.end());
         usb.dropBootupEvent = true;
-        const Report r = load(usb, bundle, nullptr);
+        const Report r = load(usb, gapBundle, nullptr);
         assert(!r.loaded && r.resets == 1 && usb.closedFlag);
     }
     {
-        auto badIml = iml;
-        badIml[8] ^= 0xff; // corrupt RSA CSS header version
-        const Bundle bad{{badIml.data(), badIml.size()}, {op.data(), op.size()}, {ddc.data(), ddc.size()}};
+        auto badOp = gapOp;
+        badOp[8] ^= 0xff; // corrupt RSA CSS header version
+        const Bundle bad{{nullptr, 0}, {badOp.data(), badOp.size()}, {gapDdc.data(), gapDdc.size()}};
         SimIntelUsb usb;
         const Report r = load(usb, bad, nullptr);
         assert(!r.loaded && strcmp(r.stage, "image") == 0);
     }
     {
         const uint8_t badDdc[2] = {0x05, 0x01}; // claims 5 bytes, only 1 available
-        const Bundle bad{{iml.data(), iml.size()}, {op.data(), op.size()}, {badDdc, sizeof(badDdc)}};
+        const Bundle bad{{nullptr, 0}, {gapOp.data(), gapOp.size()}, {badDdc, sizeof(badDdc)}};
         SimIntelUsb usb;
         const Report r = load(usb, bad, nullptr);
         assert(!r.loaded && strcmp(r.stage, "image") == 0);
     }
     {
-        const uint8_t shortDdc[2] = {0x01, 0xaa}; // len=1 < 3 (needs 2-byte ID + >=1 byte value)
-        const Bundle bad{{iml.data(), iml.size()}, {op.data(), op.size()}, {shortDdc, sizeof(shortDdc)}};
+        const uint8_t shortDdc[2] = {0x01, 0xaa}; // len=1 < 3
+        const Bundle bad{{nullptr, 0}, {gapOp.data(), gapOp.size()}, {shortDdc, sizeof(shortDdc)}};
+        SimIntelUsb usb;
+        const Report r = load(usb, bad, nullptr);
+        assert(!r.loaded && strcmp(r.stage, "image") == 0);
+    }
+    {
+        std::vector<uint8_t> oversizeDdc(256, 0x11);
+        oversizeDdc[0] = 255; // cmd_plen = len + 1 = 256 > U8_MAX!
+        const Bundle bad{{nullptr, 0}, {gapOp.data(), gapOp.size()}, {oversizeDdc.data(), oversizeDdc.size()}};
         SimIntelUsb usb;
         const Report r = load(usb, bad, nullptr);
         assert(!r.loaded && strcmp(r.stage, "image") == 0);
     }
 
-    printf("Intel BE200 BT (8087:0036 ibt-0190-0291) 2-stage SFI/IML/DDC simulation passed\n");
+    printf("Intel BE200 BT (8087:0036 GalePeak2 ibt-0291-0291 + BlazarI ibt-0190-0291) simulation passed\n");
     return 0;
 }

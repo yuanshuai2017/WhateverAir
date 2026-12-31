@@ -8,30 +8,49 @@
 
 namespace wa::intel::bz {
 
-// Command groups, opcodes, and c110-verified command versions (from c110.ucode TLV 48 & Linux iwlmld).
+// Command groups, opcodes, and wire version verified against Linux iwlmld & c110.ucode TLV 48.
 namespace mld_cmd {
+constexpr uint8_t grpLegacy = 0x00;
 constexpr uint8_t grpLong = 0x01;
+constexpr uint8_t grpSystem = 0x02;
 constexpr uint8_t grpMacConf = 0x03;
 constexpr uint8_t grpDataPath = 0x05;
 
-constexpr uint8_t phyContext = 0x08;     // grpLong, ver 6
-constexpr uint8_t phyContextVer = 6;
+// Firmware init / runtime configuration commands (Linux mld/fw.c).
+constexpr uint8_t initCompleteNotif = 0x04;  // grpLegacy notification
+constexpr uint8_t phyConfig = 0x6a;          // grpLegacy, PHY_CONFIGURATION_CMD (v3, 28 B)
+constexpr uint8_t powerTable = 0x77;         // grpLegacy, POWER_TABLE_CMD (4 B, CAM mode)
+constexpr uint8_t txAntConfig = 0x98;        // grpLegacy, TX_ANT_CONFIGURATION_CMD (4 B)
+constexpr uint8_t mccUpdate = 0xc8;          // grpLegacy, MCC_UPDATE_CMD (28 B)
 
-constexpr uint8_t macConfig = 0x08;      // grpMacConf, ver 4
-constexpr uint8_t macConfigVer = 4;
+constexpr uint8_t socConfig = 0x01;          // grpSystem, SOC_CONFIGURATION_CMD (8 B)
+constexpr uint8_t initExtendedCfg = 0x03;    // grpSystem, INIT_EXTENDED_CFG_CMD (4 B)
 
-constexpr uint8_t linkConfig = 0x09;     // grpMacConf, ver 9
-constexpr uint8_t linkConfigVer = 9;
+constexpr uint8_t phyContext = 0x08;         // grpLegacy (NOT grpLong!), PHY_CONTEXT_CMD (32 B)
+constexpr uint8_t macConfig = 0x08;          // grpMacConf, MAC_CONFIG_CMD (56 B)
+constexpr uint8_t linkConfig = 0x09;         // grpMacConf, LINK_CONFIG_CMD (208 B)
+constexpr uint8_t staConfig = 0x0a;          // grpMacConf, STA_CONFIG_CMD (112 B)
+constexpr uint8_t auxSta = 0x0b;             // grpMacConf, AUX_STA_CMD (16 B)
+constexpr uint8_t staRemove = 0x0c;          // grpMacConf, STA_REMOVE_CMD (4 B)
 
-constexpr uint8_t staConfig = 0x0a;      // grpMacConf, ver 4
-constexpr uint8_t staConfigVer = 4;
+constexpr uint8_t rfhQueueConfig = 0x0d;     // grpDataPath, RFH_QUEUE_CONFIG_CMD (4 B)
+constexpr uint8_t scdQueueConfig = 0x17;     // grpDataPath, SCD_QUEUE_CONFIG_CMD (36 B)
+constexpr uint8_t secKey = 0x18;             // grpDataPath, SEC_KEY_CMD (80 B)
 
-constexpr uint8_t staRemove = 0x0c;      // grpMacConf, ver 1
-constexpr uint8_t staRemoveVer = 1;
-
-constexpr uint8_t secKey = 0x18;         // grpDataPath, ver 2 on c110
-constexpr uint8_t secKeyVer = 2;
+// Linux iwlmld sends version=0 in CmdHeaderWide for all commands (iwl_cmd_version == 0).
+constexpr uint8_t wireVersion = 0;
 } // namespace mld_cmd
+
+namespace scd_queue_op {
+constexpr uint32_t add = 0;
+constexpr uint32_t remove = 1;
+constexpr uint32_t modify = 2;
+} // namespace scd_queue_op
+
+namespace txq_tid {
+constexpr uint8_t be = 0;
+constexpr uint8_t mgmt = 15; // IWL_MGMT_TID
+} // namespace txq_tid
 
 enum class CtxtAction : uint32_t {
     Invalid = 0,
@@ -281,6 +300,89 @@ struct __attribute__((packed)) RemoveStaCmd {
     uint32_t staId;
 };
 static_assert(sizeof(RemoveStaCmd) == 4);
+
+struct __attribute__((packed)) AuxStaCmd {
+    uint32_t staId;
+    uint32_t lmacId;
+    uint8_t macAddr[6];
+    uint16_t reserved;
+};
+static_assert(sizeof(AuxStaCmd) == 16);
+
+struct __attribute__((packed)) InitExtendedCfgCmd {
+    uint32_t initFlags;
+};
+static_assert(sizeof(InitExtendedCfgCmd) == 4);
+
+struct __attribute__((packed)) PhyCfgCmdV3 {
+    uint32_t phyCfg;
+    uint32_t flowTrigger;
+    uint32_t eventTrigger;
+    uint32_t filterCfgChains[4];
+};
+static_assert(sizeof(PhyCfgCmdV3) == 28);
+
+struct __attribute__((packed)) MccUpdateCmd {
+    uint16_t mcc;
+    uint8_t sourceId;
+    uint8_t reserved;
+    uint32_t key;
+    uint8_t reserved2[20];
+};
+static_assert(sizeof(MccUpdateCmd) == 28);
+
+struct __attribute__((packed)) TxAntCfgCmd {
+    uint32_t valid;
+};
+static_assert(sizeof(TxAntCfgCmd) == 4);
+
+struct __attribute__((packed)) SocConfigCmd {
+    uint32_t flags;
+    uint32_t latency;
+};
+static_assert(sizeof(SocConfigCmd) == 8);
+
+struct __attribute__((packed)) RfhQueueConfigCmd {
+    uint8_t numQueues;
+    uint8_t rxQueueNoRssMode;
+    uint8_t enSplitRb;
+    uint8_t reserved;
+};
+static_assert(sizeof(RfhQueueConfigCmd) == 4);
+
+struct __attribute__((packed)) DevicePowerCmd {
+    uint16_t flags;
+    uint16_t reserved;
+};
+static_assert(sizeof(DevicePowerCmd) == 4);
+
+struct __attribute__((packed)) ScdQueueCfgCmd {
+    uint32_t operation;
+    union {
+        struct __attribute__((packed)) {
+            uint32_t staMask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint32_t flags;
+            uint32_t cbSize;
+            uint64_t bcDramAddr;
+            uint64_t tfdqDramAddr;
+        } add;
+        struct __attribute__((packed)) {
+            uint32_t staMask;
+            uint32_t tid;
+        } remove;
+    } u;
+};
+static_assert(sizeof(ScdQueueCfgCmd) == 36);
+
+struct __attribute__((packed)) TxQueueCfgRsp {
+    uint16_t queueNumber;
+    uint16_t flags;
+    uint16_t writePointer;
+    uint16_t reserved;
+};
+static_assert(sizeof(TxQueueCfgRsp) == 8);
 
 struct __attribute__((packed)) SecKeyCmd {
     uint32_t action;

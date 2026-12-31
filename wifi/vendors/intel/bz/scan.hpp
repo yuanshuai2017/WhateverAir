@@ -13,17 +13,21 @@ namespace scan_cmd {
 constexpr uint8_t grpLong = 0x01;
 constexpr uint8_t grpLegacy = 0x00;
 
-constexpr uint8_t scanCfg = 0x0c;          // grpLong, ver 5
-constexpr uint8_t scanCfgVer = 5;
-
-constexpr uint8_t scanReqUmac = 0x0d;      // grpLong, ver 18
-constexpr uint8_t scanReqUmacVer = 18;
-
-constexpr uint8_t scanAbortUmac = 0x0e;    // grpLong, ver 1
-constexpr uint8_t scanAbortUmacVer = 1;
-
-constexpr uint8_t scanCompleteUmac = 0xc1; // grpLegacy notification
+constexpr uint8_t scanCfg = 0x0c;          // grpLong, SCAN_CFG_CMD (v5, 12 B)
+constexpr uint8_t scanReqUmac = 0x0d;      // grpLong, SCAN_REQ_UMAC (v18, 1948 B)
+constexpr uint8_t scanAbortUmac = 0x0e;    // grpLong, SCAN_ABORT_UMAC (8 B)
+constexpr uint8_t scanCompleteUmac = 0x0f; // grpLegacy notification (fw/api/commands.h)
 } // namespace scan_cmd
+
+struct __attribute__((packed)) ScanConfigV5 {
+    uint8_t enableCamMode;
+    uint8_t enablePromiscuousMode;
+    uint8_t bcastStaId;
+    uint8_t reserved;
+    uint32_t txChains;
+    uint32_t rxChains;
+};
+static_assert(sizeof(ScanConfigV5) == 12);
 
 namespace scan_flags_v2 {
 constexpr uint16_t passAll = 1u << 1;

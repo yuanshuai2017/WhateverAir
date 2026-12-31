@@ -27,18 +27,24 @@ MUTATIONS = [
      "uint8_t(bootAddr & 0xffu), uint8_t((bootAddr >> 8) & 0xffu),",
      "0x00, 0x00,"),
     ("skip_ddc_load",
-     "if (!loadDdc()) return false;",
-     "if (false && !loadDdc()) return false;"),
+     "loadDdc();",
+     "(void)0;"),
+    ("ddc_omit_length_byte",
+     "hciControl(opWriteDdc, bundle.ddc.bytes + pos, uint8_t(len + 1u), nullptr, nullptr, 2000)",
+     "hciControl(opWriteDdc, bundle.ddc.bytes + pos + 1, len, nullptr, nullptr, 2000)"),
+    ("skip_dsbr",
+     "if (!setDsbr(ver)) return false;",
+     "(void)ver;"),
     ("skip_event_mask",
      "if (!hciControl(opSetEventMask, mask, sizeof(mask))) return false;",
      "(void)mask;"),
     ("skip_ddc_validation",
-     "if (len < 3 || size - pos < 1u + len) return false;",
-     "if (false && (len < 3 || size - pos < 1u + len)) return false;"),
+     "if (len < 3 || len > 254 || size - pos < 1u + len) return false;",
+     "if (false && (len < 3 || len > 254 || size - pos < 1u + len)) return false;"),
 ]
 
 
-def run_one(mut_root, src, iml, op, ddc, case_spec):
+def run_one(mut_root, src, fw_args, case_spec):
     name, old, new = case_spec
     require(old in src, f"Mutation pattern missing: {name}")
     case = mut_root / name
@@ -53,7 +59,7 @@ def run_one(mut_root, src, iml, op, ddc, case_spec):
             capture_output=True, text=True,
         )
         require(comp.returncode == 0, f"Mutation {name} failed to compile:\n{comp.stderr}")
-        res = subprocess.run([str(exe), iml, op, ddc], capture_output=True, text=True)
+        res = subprocess.run([str(exe), *fw_args], capture_output=True, text=True)
         require(res.returncode != 0, f"Mutation SURVIVED: {name}")
     finally:
         shutil.rmtree(case, ignore_errors=True)
@@ -61,12 +67,12 @@ def run_one(mut_root, src, iml, op, ddc, case_spec):
 
 def main():
     work = Path(sys.argv[1])
-    iml, op, ddc = sys.argv[2], sys.argv[3], sys.argv[4]
+    fw_args = sys.argv[2:]
     src = (ROOT / "bt/vendors/intel/be200.hpp").read_text()
     mut_root = work / "bt-intel-mut"
     workers = min(len(MUTATIONS), max(1, os.cpu_count() or 1))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_one, mut_root, src, iml, op, ddc, spec) for spec in MUTATIONS]
+        futures = [pool.submit(run_one, mut_root, src, fw_args, spec) for spec in MUTATIONS]
         for fut in futures:
             fut.result()
     print(f"All {len(MUTATIONS)}/{len(MUTATIONS)} Intel Bluetooth mutations KILLED")

@@ -6,15 +6,16 @@
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <IOKit/usb/IOUSBHostInterface.h>
 #include <kern/clock.h>
-#include "bt/common/hci.hpp"
+#include "bt/vendors/intel/be200.hpp"
 
 namespace bt::intel {
 
 // Darwin USB Bluetooth transport exposing Control, Interrupt IN, Bulk IN, and Bulk OUT pipes
-// required by Intel BE200 (8087:0036) bootloader 0xFC09 Secure Send.
+// with wMaxPacketSize-aligned reads and HCI event reassembly for USB 1.1 Full Speed BE200.
 struct USB {
     IOService *client;
     IOUSBHostDevice *device;
+    Details *details{};
     IOUSBHostInterface *interface{};
     IOUSBHostPipe *intrIn{};
     IOUSBHostPipe *bulkIn{};
@@ -23,7 +24,11 @@ struct USB {
     IOBufferMemoryDescriptor *intrBuf{};
     IOBufferMemoryDescriptor *bulkInBuf{};
     IOBufferMemoryDescriptor *bulkOutBuf{};
-    bool intrPrepared{}, bulkInPrepared{}, bulkOutPrepared{}, completed{};
+    EventAssembler intrAsm{};
+    EventAssembler bulkAsm{};
+    uint16_t intrMaxPkt = 16;
+    uint16_t bulkInMaxPkt = 64;
+    bool intrPrepared{}, bulkInPrepared{}, bulkOutPrepared{}, completed{}, intrInFlight{};
     uint32_t received{};
     IOReturn result{};
 
@@ -41,6 +46,8 @@ struct USB {
         uint8_t intrInAddr = 0;
         uint8_t bulkInAddr = 0;
         uint8_t bulkOutAddr = 0;
+        uint16_t intrMaxPkt = 16;
+        uint16_t bulkInMaxPkt = 64;
         bool valid() const { return intrInAddr && bulkInAddr && bulkOutAddr; }
     };
 
@@ -57,8 +64,15 @@ struct USB {
             const bool isIn = StandardUSB::getEndpointDirection(ep) == kUSBIn;
             const auto type = StandardUSB::getEndpointType(ep);
             const uint8_t addr = StandardUSB::getEndpointAddress(ep);
-            if (type == kUSBInterrupt && isIn) eps.intrInAddr = addr;
-            if (type == kUSBBulk && isIn) eps.bulkInAddr = addr;
+            const uint16_t mps = ep->wMaxPacketSize & 0x07ffu;
+            if (type == kUSBInterrupt && isIn) {
+                eps.intrInAddr = addr;
+                if (mps >= 8u && mps <= 4096u) eps.intrMaxPkt = mps;
+            }
+            if (type == kUSBBulk && isIn) {
+                eps.bulkInAddr = addr;
+                if (mps >= 8u && mps <= 4096u) eps.bulkInMaxPkt = mps;
+            }
             if (type == kUSBBulk && !isIn) eps.bulkOutAddr = addr;
         }
         return eps;
@@ -81,6 +95,8 @@ struct USB {
             if (port->open(client)) {
                 port->retain();
                 interface = port;
+                intrMaxPkt = eps.intrMaxPkt;
+                bulkInMaxPkt = eps.bulkInMaxPkt;
                 intrIn = port->copyPipe(eps.intrInAddr);
                 bulkIn = port->copyPipe(eps.bulkInAddr);
                 bulkOut = port->copyPipe(eps.bulkOutAddr);
@@ -99,6 +115,10 @@ struct USB {
     }
 
     void close() {
+        if (intrInFlight && intrIn) {
+            intrIn->abort(IOUSBHostIOSource::kAbortSynchronous);
+            intrInFlight = false;
+        }
         if (intrPrepared) intrBuf->complete(kIODirectionIn);
         if (bulkInPrepared) bulkInBuf->complete(kIODirectionIn);
         if (bulkOutPrepared) bulkOutBuf->complete(kIODirectionOut);
@@ -142,17 +162,23 @@ struct USB {
     }
 
     bool bulkRead(uint8_t *p, unsigned &n, uint64_t until) {
-        const uint64_t now = ms();
-        const uint32_t timeout = now < until ? uint32_t(until - now) : 1u;
-        uint32_t got = 0;
-        auto rc = bulkIn->io(bulkInBuf, 4096, got, timeout);
-        if (rc == kIOUSBPipeStalled && bulkIn->clearStall(true) == kIOReturnSuccess) {
-            rc = bulkIn->io(bulkInBuf, 4096, got, timeout);
+        if (bulkAsm.pop(p, n)) return true;
+        for (;;) {
+            if (!live()) return false;
+            const uint64_t now = ms();
+            if (now >= until) return false;
+            const uint32_t timeout = uint32_t(until - now);
+            uint32_t got = 0;
+            auto rc = bulkIn->io(bulkInBuf, bulkInMaxPkt, got, timeout);
+            if (rc == kIOUSBPipeStalled && bulkIn->clearStall(true) == kIOReturnSuccess) {
+                rc = bulkIn->io(bulkInBuf, bulkInMaxPkt, got, timeout);
+            }
+            if (rc != kIOReturnSuccess) return false;
+            if (got > 0 && !bulkAsm.push(static_cast<const uint8_t *>(bulkInBuf->getBytesNoCopy()), got)) {
+                return false;
+            }
+            if (bulkAsm.pop(p, n)) return true;
         }
-        if (rc != kIOReturnSuccess || got > 257) return false;
-        n = got;
-        memcpy(p, bulkInBuf->getBytesNoCopy(), n);
-        return true;
     }
 
     static void complete(void *owner, void *, IOReturn rc, uint32_t bytes) {
@@ -165,37 +191,60 @@ struct USB {
         IOLockUnlock(u.lock);
     }
 
-    bool submit() {
+    bool submitIntr() {
         IOUSBHostCompletion cb{this, complete, nullptr};
+        IOLockLock(lock);
         completed = false;
-        auto rc = intrIn->io(intrBuf, 4096, &cb, 0);
+        received = 0;
+        result = kIOReturnError;
+        IOLockUnlock(lock);
+        auto rc = intrIn->io(intrBuf, intrMaxPkt, &cb, 0);
         if (rc == kIOUSBPipeStalled && intrIn->clearStall(true) == kIOReturnSuccess) {
-            rc = intrIn->io(intrBuf, 4096, &cb, 0);
+            rc = intrIn->io(intrBuf, intrMaxPkt, &cb, 0);
         }
-        return rc == kIOReturnSuccess;
+        intrInFlight = (rc == kIOReturnSuccess);
+        return intrInFlight;
+    }
+
+    bool submit() {
+        if (intrAsm.hasEvent()) return true;
+        return submitIntr();
     }
 
     bool wait(uint8_t *p, unsigned &n, uint64_t until) {
-        const auto now = ms();
-        uint64_t deadline;
-        clock_interval_to_deadline(now < until ? unsigned(until - now) : 0, kMillisecondScale, &deadline);
-        IOLockLock(lock);
-        while (!completed) {
-            if (IOLockSleepDeadline(lock, &completed, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-                break;
+        if (intrAsm.pop(p, n)) return true;
+        for (;;) {
+            const auto now = ms();
+            uint64_t deadline;
+            clock_interval_to_deadline(now < until ? unsigned(until - now) : 0,
+                                       kMillisecondScale, &deadline);
+            IOLockLock(lock);
+            while (!completed) {
+                if (IOLockSleepDeadline(lock, &completed, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                    break;
+                }
             }
+            const bool done = completed;
+            const IOReturn rc = result;
+            const uint32_t got = received;
+            IOLockUnlock(lock);
+            if (!done) return false;
+            intrInFlight = false;
+            if (rc != kIOReturnSuccess) return false;
+            if (got > 0 && !intrAsm.push(static_cast<const uint8_t *>(intrBuf->getBytesNoCopy()), got)) {
+                return false;
+            }
+            if (intrAsm.pop(p, n)) return true;
+            if (!live() || ms() >= until || !submitIntr()) return false;
         }
-        const bool ok = completed && result == kIOReturnSuccess && received <= 257;
-        if (ok) {
-            n = received;
-            memcpy(p, intrBuf->getBytesNoCopy(), n);
-        }
-        IOLockUnlock(lock);
-        return ok;
     }
 
     void cancel() {
-        intrIn->abort(IOUSBHostIOSource::kAbortSynchronous);
+        if (intrInFlight) {
+            intrIn->abort(IOUSBHostIOSource::kAbortSynchronous);
+            intrInFlight = false;
+        }
+        intrAsm.reset();
     }
 
     void publish(const Report &r);

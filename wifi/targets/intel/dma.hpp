@@ -10,9 +10,9 @@
 namespace wa::intel::be200 {
 
 // 36-bit physically contiguous cache-coherent DMA allocator for BE200 Context Info v2 and TFH/MQ rings
-// (matching Linux IWL_TX_DMA_MASK = DMA_BIT_MASK(36)).
+// (matching Linux IWL_TX_DMA_MASK = DMA_BIT_MASK(36)). Peak AWDL station budget is ~1300 blocks.
 class DarwinDma final : public bz::DmaAllocator {
-    static constexpr uint32_t maxBlocks = 1024;
+    static constexpr uint32_t maxBlocks = 2048;
     static constexpr uint64_t dmaMask36 = 0x0000000fffffffffULL;
 
     struct Entry {

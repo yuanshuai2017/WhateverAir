@@ -15,8 +15,13 @@ struct WaBzFwChunk {
 struct WaBzUcodeTable {
     uint32_t coreRelease;
     uint32_t build;
+    uint32_t phyConfig;
+    uint32_t calibFlowTrigger;
+    uint32_t calibEventTrigger;
     const uint8_t *iml;
     uint32_t imlLen;
+    const uint8_t *embeddedPnvm;
+    uint32_t embeddedPnvmLen;
     uint32_t lmacCount;
     uint32_t umacCount;
     uint32_t pagingCount;

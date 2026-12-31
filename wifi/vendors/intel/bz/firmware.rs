@@ -29,6 +29,7 @@ const MAX_API_WORDS: usize = 4;
 const MAX_CAPA_WORDS: usize = 6;
 
 const TLV_SEC_RT: u32 = 19;
+const TLV_DEF_CALIB: u32 = 22;
 const TLV_PHY_SKU: u32 = 23;
 const TLV_NUM_OF_CPU: u32 = 27;
 const TLV_API_CHANGES_SET: u32 = 29;
@@ -90,6 +91,8 @@ pub struct Image<'a> {
     build: u32,
     num_cpus: u32,
     phy_config: u32,
+    calib_flow_trigger: u32,
+    calib_event_trigger: u32,
     paging_mem_size: u32,
     hw_type: Option<HardwareType>,
     num_stations: u32,
@@ -172,6 +175,8 @@ impl<'a> Image<'a> {
             build: le32(bytes, 76)?,
             num_cpus: 1,
             phy_config: 0,
+            calib_flow_trigger: 0,
+            calib_event_trigger: 0,
             paging_mem_size: 0,
             hw_type: None,
             num_stations: 0,
@@ -239,6 +244,15 @@ impl<'a> Image<'a> {
                                 image.paging_count += 1;
                             }
                         }
+                    }
+                }
+                TLV_DEF_CALIB => {
+                    if payload.len() < 12 {
+                        return Err(Error::TlvLength);
+                    }
+                    if le32(payload, 0)? == 0 {
+                        image.calib_flow_trigger = le32(payload, 4)?;
+                        image.calib_event_trigger = le32(payload, 8)?;
                     }
                 }
                 TLV_PHY_SKU => {
@@ -363,6 +377,18 @@ impl<'a> Image<'a> {
 
     pub fn phy_config(&self) -> u32 {
         self.phy_config
+    }
+
+    pub fn calib_flow_trigger(&self) -> u32 {
+        self.calib_flow_trigger
+    }
+
+    pub fn calib_event_trigger(&self) -> u32 {
+        self.calib_event_trigger
+    }
+
+    pub fn embedded_pnvm(&self) -> Option<&'a [u8]> {
+        self.embedded_pnvm
     }
 
     pub fn paging_mem_size(&self) -> u32 {
@@ -537,13 +563,24 @@ pub trait SectionSink<'a> {
     fn push(&mut self, kind: u8, sec: Section<'a>) -> Result<(), Error>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UcodeMeta<'a> {
+    pub core_release: u32,
+    pub build: u32,
+    pub phy_config: u32,
+    pub calib_flow_trigger: u32,
+    pub calib_event_trigger: u32,
+    pub iml: &'a [u8],
+    pub embedded_pnvm: &'a [u8],
+}
+
 /// Streaming TLV ucode parser for small kernel stacks: invokes `sink` in place without
 /// constructing the full 4.6 KiB `Image` struct on the stack.
 #[inline(always)]
 pub fn visit_ucode<'a, S: SectionSink<'a>>(
     bytes: &'a [u8],
     sink: &mut S,
-) -> Result<(u32, u32, &'a [u8]), Error> {
+) -> Result<UcodeMeta<'a>, Error> {
     if bytes.len() <= HEADER_LEN {
         return Err(Error::Size);
     }
@@ -552,7 +589,11 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
     }
     let mut core_release = le32(bytes, 72)?;
     let mut build = le32(bytes, 76)?;
+    let mut phy_config = 0u32;
+    let mut calib_flow_trigger = 0u32;
+    let mut calib_event_trigger = 0u32;
     let mut iml: &'a [u8] = &[];
+    let mut embedded_pnvm: &'a [u8] = &[];
     let mut lmac_count = 0usize;
     let mut umac_count = 0usize;
     let mut paging_count = 0usize;
@@ -608,6 +649,21 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
                     sink.push(kind, sec)?;
                 }
             }
+            TLV_DEF_CALIB => {
+                if payload.len() < 12 {
+                    return Err(Error::TlvLength);
+                }
+                if le32(payload, 0)? == 0 {
+                    calib_flow_trigger = le32(payload, 4)?;
+                    calib_event_trigger = le32(payload, 8)?;
+                }
+            }
+            TLV_PHY_SKU => {
+                if payload.len() != 4 {
+                    return Err(Error::TlvLength);
+                }
+                phy_config = le32(payload, 0)?;
+            }
             TLV_NUM_OF_CPU => {
                 if payload.len() != 4 {
                     return Err(Error::TlvLength);
@@ -629,6 +685,11 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
                 }
                 iml = payload;
             }
+            TLV_PNVM_DATA => {
+                if !payload.is_empty() {
+                    embedded_pnvm = payload;
+                }
+            }
             _ => {}
         }
     }
@@ -639,7 +700,15 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
     if lmac_count == 0 || umac_count == 0 {
         return Err(Error::MissingSections);
     }
-    Ok((core_release, build, iml))
+    Ok(UcodeMeta {
+        core_release,
+        build,
+        phy_config,
+        calib_flow_trigger,
+        calib_event_trigger,
+        iml,
+        embedded_pnvm,
+    })
 }
 
 /// Streaming PNVM SKU selector returning the exact two unfragmented payload slices for BE200.

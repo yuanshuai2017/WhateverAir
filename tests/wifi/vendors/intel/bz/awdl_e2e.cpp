@@ -74,12 +74,23 @@ class SimBe200AwdlAir final : public Pci {
     uint16_t cmdReg = 0;
     uint32_t lastPrphWaddr = 0;
     uint32_t cmdReadPtr = 0;
-    uint32_t txReadPtr[4]{};
-    uint64_t txQueueDmas[4]{};
     uint32_t hwUsedIdx = 0;
     uint32_t hwFreeConsumed = 0;
     uint32_t rxRingSize = 64;
     uint32_t nextGp2 = 200000u;
+
+    struct SimTxq {
+        bool active = false;
+        uint32_t staMask = 0;
+        uint8_t tid = 0;
+        uint32_t qid = 0;
+        uint64_t tfdDma = 0;
+        uint64_t bcDma = 0;
+        uint32_t readPtr = 0;
+    };
+    SimTxq txqs[12]{};
+    uint32_t nextQid = 32;
+    uint32_t nextInitPtr = 5;
 
 public:
     const uint8_t apBssid[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
@@ -90,9 +101,12 @@ public:
     uint8_t apChannel = 36;
     uint8_t activeAwdlChannel = 149;
 
+    unsigned rxDoorbells = 0;
     unsigned staMacRemoves = 0;
     unsigned awdlMacAdds = 0;
     unsigned awdlMacRemoves = 0;
+    unsigned auxStaAdds = 0;
+    unsigned auxStaRemoves = 0;
     unsigned phy2Adds = 0;
     unsigned phy2Removes = 0;
     unsigned link3AddsOnPhy0 = 0;
@@ -118,10 +132,7 @@ public:
         regs[csr::macAddr1Otp / 4] = uint32_t(staMac[4]) | (uint32_t(staMac[5]) << 8);
     }
 
-    void setTxQueueDma(uint32_t qid, uint64_t addr) {
-        assert(qid < 4);
-        txQueueDmas[qid] = addr;
-    }
+    void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
 
     bool open() override { if (isOpen) return false; isOpen = true; return true; }
     bool close() override { if (!isOpen) return false; isOpen = false; return true; }
@@ -171,19 +182,14 @@ public:
         uint8_t *rxBuf = dma.lookupMut(bd.addr, RxRing::rxBufferBytes);
         assert(rxBuf != nullptr);
 
-        const bool wide = (groupId != cmdGroupLegacy);
-        const uint32_t hdrLen = wide ? sizeof(CmdHeaderWide) : sizeof(CmdHeader);
-        const uint32_t frameLen = hdrLen + payloadLen;
+        // BZ hardware ALWAYS uses 4-byte CmdHeader for all RX packets.
+        (void)version;
+        const uint32_t frameLen = sizeof(CmdHeader) + payloadLen;
         const uint32_t lenAndFlags = frameLen & rxFrameSizeMask;
         memcpy(rxBuf, &lenAndFlags, 4);
-        if (wide) {
-            CmdHeaderWide wh{cmd, groupId, seq, payloadLen, 0, version};
-            memcpy(rxBuf + 4, &wh, sizeof(wh));
-        } else {
-            CmdHeader sh{cmd, groupId, seq};
-            memcpy(rxBuf + 4, &sh, sizeof(sh));
-        }
-        if (payload && payloadLen) memcpy(rxBuf + 4 + hdrLen, payload, payloadLen);
+        CmdHeader sh{cmd, groupId, seq};
+        memcpy(rxBuf + 4, &sh, sizeof(sh));
+        if (payload && payloadLen) memcpy(rxBuf + 4 + sizeof(CmdHeader), payload, payloadLen);
 
         RxCompletionDescBz cd{bd.rbid, 0, 0};
         auto *usedBds = dma.lookupMut(ci.mcrBaseAddr, rxRingSize * sizeof(cd));
@@ -233,9 +239,12 @@ public:
 
     bool write32(uint32_t offset, uint32_t value) override {
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
-        if (offset == csr::gpCntrl) {
+        if (offset == csr::intStatus) {
+            regs[offset / 4] &= ~value;
+            return true;
+        } else if (offset == csr::gpCntrl) {
             if (value & csr::gpSwReset) {
-                value &= ~(csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit);
+                value &= ~(csr::gpSwReset | csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit | csr::gpRomStart);
             } else if ((value & (csr::gpBzMacAccessReq | csr::gpMacInit)) ==
                        (csr::gpBzMacAccessReq | csr::gpMacInit)) {
                 value |= csr::gpMacStatus;
@@ -248,15 +257,15 @@ public:
                 ((csr::uregDoorbellToIsr6 + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
             if (lastPrphWaddr == expected && value == csr::doorbellPnvmBit) {
                 PnvmInitCompleteNtfy done{0};
-                injectRx(cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit,
+                injectRx(cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&done), sizeof(done));
             }
         } else if (offset == csr::hbusTargWrptr) {
             const uint32_t qid = value >> csr::hbusWrptrQueueShift;
             const uint32_t ptr = value & 0xffffu;
-            if (qid == 0) handleCmdQueue(ptr);
-            else if (qid == 1) handleStationTx(ptr);
-            else if (qid == awdl_id::txQueueId) handleDirectTx(ptr);
+            if (qid >= 512u) ++rxDoorbells;
+            else if (qid == 0) handleCmdQueue(ptr);
+            else handleTxQueue(qid, ptr);
         }
         regs[offset / 4] = value;
         return true;
@@ -271,14 +280,67 @@ public:
             const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
             CmdHeaderWide wh{};
             memcpy(&wh, buf, sizeof(wh));
-            // BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE (0x01/0x77)!
+            // BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE on grpLong (0x01/0x77)!
             assert(!(wh.groupId == mld_cmd::grpMacConf && wh.cmd == 0x0e));
             assert(!(wh.groupId == mld_cmd::grpLong && wh.cmd == 0x77));
+            assert(wh.version == mld_cmd::wireVersion);
+
+            if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::scdQueueConfig) {
+                assert(wh.length == sizeof(ScdQueueCfgCmd));
+                ScdQueueCfgCmd scd{};
+                memcpy(&scd, buf + sizeof(wh), sizeof(scd));
+                if (scd.operation == scd_queue_op::add) {
+                    assert(scd.u.add.cbSize == encodeTfdCbSize(TxQueue::capacity));
+                    SimTxq *slot = nullptr;
+                    for (auto &q : txqs) { if (!q.active) { slot = &q; break; } }
+                    assert(slot != nullptr);
+                    const uint32_t qid = nextQid++;
+                    const uint32_t initPtr = nextInitPtr;
+                    nextInitPtr = (nextInitPtr + 3u) & (TxQueue::capacity - 1u);
+                    *slot = {true, scd.u.add.staMask, scd.u.add.tid, qid,
+                             scd.u.add.tfdqDramAddr, scd.u.add.bcDramAddr, initPtr};
+                    TxQueueCfgRsp rsp{uint16_t(qid), 0, uint16_t(initPtr), 0};
+                    injectRx(wh.groupId, wh.cmd, 0, wh.sequence,
+                             reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+                } else if (scd.operation == scd_queue_op::remove) {
+                    bool found = false;
+                    for (auto &q : txqs) {
+                        if (q.active && q.staMask == scd.u.remove.staMask && q.tid == scd.u.remove.tid) {
+                            q.active = false;
+                            found = true;
+                            break;
+                        }
+                    }
+                    assert(found);
+                    uint32_t ok = 0;
+                    injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
+                } else {
+                    assert(false);
+                }
+                cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                continue;
+            }
 
             uint32_t ok = 0;
-            injectRx(wh.groupId, wh.cmd, wh.version, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
+            injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
 
-            if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::macConfig) {
+            if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyConfig) {
+                injectRx(mld_cmd::grpLegacy, mld_cmd::initCompleteNotif, 0, seqRxNotificationBit, nullptr, 0);
+            } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::auxSta) {
+                AuxStaCmd aux{};
+                assert(wh.length == sizeof(aux));
+                memcpy(&aux, buf + sizeof(wh), sizeof(aux));
+                assert(aux.staId == awdl_id::auxStaId && aux.lmacId == 0u);
+                ++auxStaAdds;
+            } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staRemove) {
+                RemoveStaCmd rm{};
+                memcpy(&rm, buf + sizeof(wh), sizeof(rm));
+                for (const auto &q : txqs) {
+                    assert(!(q.active && (q.staMask & (1u << rm.staId))) &&
+                           "All TVQM queues for STA must be removed BEFORE STA_REMOVE");
+                }
+                if (rm.staId == awdl_id::auxStaId) ++auxStaRemoves;
+            } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::macConfig) {
                 MacConfigCmd mc{};
                 memcpy(&mc, buf + sizeof(wh), sizeof(mc));
                 if (mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Remove)) ++staMacRemoves;
@@ -287,9 +349,10 @@ public:
                     if (mc.action == uint32_t(CtxtAction::Add)) ++awdlMacAdds;
                     if (mc.action == uint32_t(CtxtAction::Remove)) ++awdlMacRemoves;
                 }
-            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyContext) {
+            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyContext) {
                 PhyContextCmd pc{};
                 memcpy(&pc, buf + sizeof(wh), sizeof(pc));
+                assert(pc.lmacId == 0u);
                 if (pc.idAndColor == 0 && pc.action == uint32_t(CtxtAction::Remove)) {
                     ++phy0Removes;
                     if (link3CurrentlyActive) link3ActiveWhenPhy0Removed = true;
@@ -319,7 +382,7 @@ public:
                     assert(sc.staId == awdl_id::primaryStaId);
                 }
             } else if (wh.groupId == awdl_cmd::grpDataPath && wh.cmd == awdl_cmd::tlcConfig) {
-                assert(wh.version == awdl_cmd::tlcConfigVer && wh.length == sizeof(TlcConfigCmdV6));
+                assert(wh.length == sizeof(TlcConfigCmdV6));
                 memcpy(&lastTlc, buf + sizeof(wh), sizeof(lastTlc));
                 ++tlcConfigs;
             } else if (wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac) {
@@ -336,16 +399,30 @@ public:
         }
     }
 
-    void handleStationTx(uint32_t nextWrite) {
-        const auto *tfds = dma.lookupMut(txQueueDmas[1], TxQueue::capacity * sizeof(TfhTfd));
-        while (txReadPtr[1] != nextWrite) {
+    void handleTxQueue(uint32_t qid, uint32_t nextWrite) {
+        SimTxq *q = nullptr;
+        for (auto &cand : txqs) {
+            if (cand.active && cand.qid == qid) { q = &cand; break; }
+        }
+        assert(q != nullptr);
+        if (q->staMask == (1u << 0)) handleStationTx(*q, nextWrite);
+        else handleDirectTx(*q, nextWrite);
+    }
+
+    void handleStationTx(SimTxq &q, uint32_t nextWrite) {
+        const auto *tfds = dma.lookupMut(q.tfdDma, TxQueue::capacity * sizeof(TfhTfd));
+        const auto *bcTbl = dma.lookupMut(q.bcDma, TxQueue::bcTblBytes);
+        while (q.readPtr != nextWrite) {
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + txReadPtr[1] * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
             const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
             CmdHeader hdr{};
             TxCmdV12 tc{};
             memcpy(&hdr, buf, sizeof(hdr));
             memcpy(&tc, buf + sizeof(hdr), sizeof(tc));
+            uint16_t bcEnt = 0;
+            memcpy(&bcEnt, bcTbl + q.readPtr * sizeof(uint16_t), sizeof(bcEnt));
+            assert(bcEnt == uint16_t(tc.len & 0x3fffu));
             const uint32_t mh = ((tc.offloadAssist >> 8) & 0x1fu) * 2u;
             const uint32_t pad = (tc.offloadAssist & (1u << 13)) ? 2u : 0u;
             const uint8_t *raw = buf + sizeof(hdr) + sizeof(tc);
@@ -354,7 +431,7 @@ public:
 
             TxRespV9 rsp{};
             rsp.frameCount = 1;
-            rsp.txQueue = 1;
+            rsp.txQueue = uint16_t(q.qid);
             rsp.status.status = tx_status::success;
             rsp.status.sequence = hdr.sequence;
             injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
@@ -387,21 +464,24 @@ public:
                 memcpy(echo.data() + 16, dot11.data() + 16, 6);
                 injectAirFrame(apChannel, echo.data(), uint16_t(echo.size()));
             }
-            txReadPtr[1] = (txReadPtr[1] + 1u) % TxQueue::capacity;
+            q.readPtr = (q.readPtr + 1u) % TxQueue::capacity;
         }
     }
 
-    void handleDirectTx(uint32_t nextWrite) {
-        const uint32_t qid = awdl_id::txQueueId;
-        const auto *tfds = dma.lookupMut(txQueueDmas[qid], TxQueue::capacity * sizeof(TfhTfd));
-        while (txReadPtr[qid] != nextWrite) {
+    void handleDirectTx(SimTxq &q, uint32_t nextWrite) {
+        const auto *tfds = dma.lookupMut(q.tfdDma, TxQueue::capacity * sizeof(TfhTfd));
+        const auto *bcTbl = dma.lookupMut(q.bcDma, TxQueue::bcTblBytes);
+        while (q.readPtr != nextWrite) {
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + txReadPtr[qid] * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
             const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
             CmdHeader hdr{};
             TxCmdV12 tc{};
             memcpy(&hdr, buf, sizeof(hdr));
             memcpy(&tc, buf + sizeof(hdr), sizeof(tc));
+            uint16_t bcEnt = 0;
+            memcpy(&bcEnt, bcTbl + q.readPtr * sizeof(uint16_t), sizeof(bcEnt));
+            assert(bcEnt == uint16_t(tc.len & 0x3fffu));
             assert((tc.flags & tx_flags::encryptDis) != 0 && "AWDL frames must never request HW cipher");
 
             const uint32_t mh = ((tc.offloadAssist >> 8) & 0x1fu) * 2u;
@@ -413,16 +493,18 @@ public:
 
             TxRespV9 rsp{};
             rsp.frameCount = 1;
-            rsp.txQueue = uint16_t(qid);
+            rsp.txQueue = uint16_t(q.qid);
             rsp.status.status = tx_status::success;
             rsp.status.sequence = hdr.sequence;
             injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
                      reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
 
             if (dot11[0] == 0xd0) {
+                assert(q.staMask == (1u << awdl_id::auxStaId) && q.tid == txq_tid::mgmt);
                 ++announcementsTx;
             } else if ((dot11[0] == 0x08 || dot11[0] == 0x88) && !(dot11[1] & 3u) &&
                        dot11.size() >= mh + 16) {
+                assert(q.staMask == (1u << awdl_id::primaryStaId) && q.tid == txq_tid::be);
                 ++directDataTx;
                 // Simulated iPhone peer echoes AWDL IPv6 data frame back (swap DA/SA, keep AWDL BSSID)!
                 if (echoDirectData && dot11.size() >= mh + 16 + 40) {
@@ -442,7 +524,7 @@ public:
                     injectAirFrame(activeAwdlChannel, echo.data(), uint16_t(echo.size()));
                 }
             }
-            txReadPtr[qid] = (txReadPtr[qid] + 1u) % TxQueue::capacity;
+            q.readPtr = (q.readPtr + 1u) % TxQueue::capacity;
         }
     }
 };
@@ -497,8 +579,11 @@ void bootMachine(Machine &machine, SimBe200AwdlAir &pci, uint64_t &now) {
     PnvmChunks pnvm{p0, sizeof(p0), p1, sizeof(p1)};
 
     assert(machine.start(imgs, pnvm, 64));
-    pci.setTxQueueDma(1, machine.txQueueDma());
-    pci.setTxQueueDma(awdl_id::txQueueId, machine.directTxQueueDma());
+    assert(pci.rxDoorbells == 0 && !machine.aliveIrqObserved());
+    pci.raiseAliveIrq();
+    now += 1000;
+    assert(machine.session.update(now));
+    assert(machine.aliveIrqObserved() && pci.rxDoorbells == 1);
 
     AliveNtfV8 alive{};
     alive.v6.status = aliveStatusOk;
@@ -508,7 +593,7 @@ void bootMachine(Machine &machine, SimBe200AwdlAir &pci, uint64_t &now) {
     pci.injectRx(cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
                  reinterpret_cast<const uint8_t *>(&alive), sizeof(alive));
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8 && !machine.isReady(); ++i) {
         now += 1000;
         assert(machine.session.update(now));
     }
@@ -641,7 +726,7 @@ void testOfflineStandaloneAwdl() {
     for (int i = 0; i < 8 && !radio.proximity.window.published; ++i) {
         stepAll(machine, radio, now, 1000);
     }
-    assert(pci.awdlMacAdds == 1 && pci.phy2Adds == 1 && pci.link3AddsOnPhy2 == 1);
+    assert(pci.awdlMacAdds == 1 && pci.auxStaAdds == 1 && pci.phy2Adds == 1 && pci.link3AddsOnPhy2 == 1);
     assert(radio.proximity.window.published && radio.proximity.window.channel == 149);
     assert(machine.awdlState().channel() == ChannelSpec(5, 149, 155, 80));
 
@@ -688,7 +773,7 @@ void testOfflineStandaloneAwdl() {
     assert(pci.phy2Adds == phyAddsBefore && "Consecutive standalone slot must reuse PHY 2");
 
     assert(machine.shutdown(Cause::Requested));
-    assert(pci.awdlMacRemoves == 1 && pci.staMacRemoves == 1 && dma.liveCount() == 0);
+    assert(pci.awdlMacRemoves == 1 && pci.auxStaRemoves == 1 && pci.staMacRemoves == 1 && dma.liveCount() == 0);
 }
 
 void testLinkedCrossChannelMccAndSameChannelHome() {

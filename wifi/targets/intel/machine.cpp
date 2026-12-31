@@ -28,16 +28,32 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     rxClock = {};
     scanHome = {};
     pnvmChunks = pnvmData;
+    phyConfig = images.phyConfig;
+    calibFlowTrigger = images.calibFlowTrigger;
+    calibEventTrigger = images.calibEventTrigger;
+    rxRestocked = false;
+    aliveIrqSeen = false;
+    initCompleteSeen = false;
+    fwConfigSent = false;
+    macOpenPending = false;
+    macOpenSeq = 0;
+    lastCsrInt = 0;
+    lastGpCntrl = 0;
+    syncCmdWaiting = false;
+    syncCmdDone = false;
 
-    const bool queuesOk = cmdRing.init() && rxRing.init(rxEntries) && txQueue.init()
+    const bool queuesOk = cmdRing.init() && rxRing.init(rxEntries) &&
+                          txQueue.init() && dataTxQueue.init()
 #ifdef WA_AWDL
-                          && directTxQueue.init()
+                          && directAuxQueue.init() && directTxQueue.init()
 #endif
         ;
     if (!queuesOk) {
 #ifdef WA_AWDL
         directTxQueue.reset();
+        directAuxQueue.reset();
 #endif
+        dataTxQueue.reset();
         txQueue.reset();
         rxRing.reset();
         cmdRing.reset();
@@ -57,7 +73,8 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
         masterEnabled = true;
     }
 
-    if (boot.start(images, rings) != bz::BootStatus::Ok || !rxRing.restockAll(pci) ||
+    // Verified against Linux pcie/rx.c:1199-1209: do NOT restock RX ring before ALIVE IRQ fires!
+    if (boot.start(images, rings, useMsix) != bz::BootStatus::Ok ||
         !card.identify(description(owners, directOwners))) {
         boot.stop();
         if (io && masterEnabled) {
@@ -66,7 +83,9 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
         }
 #ifdef WA_AWDL
         directTxQueue.reset();
+        directAuxQueue.reset();
 #endif
+        dataTxQueue.reset();
         txQueue.reset();
         rxRing.reset();
         cmdRing.reset();
@@ -75,6 +94,128 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
 
     __builtin_memcpy(card.address, boot.info().macAddress, 6);
     session.initialAddress(boot.info().macAddress);
+    return true;
+}
+
+bool Machine::sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t reqLen,
+                          void *rspOut, uint32_t rspCap, uint32_t &rspLenOut,
+                          unsigned timeoutMs) {
+    rspLenOut = 0;
+    if (faulted || syncCmdWaiting || !rxRestocked) return false;
+    uint16_t seq = 0;
+    if (!cmdRing.submit(pci, grp, op, bz::mld_cmd::wireVersion,
+                        static_cast<const uint8_t *>(req), reqLen, seq)) {
+        return false;
+    }
+    syncCmdWaiting = true;
+    syncCmdDone = false;
+    syncCmdSeq = seq;
+    syncRspLen = 0;
+
+    for (unsigned attempt = 0; attempt <= timeoutMs; ++attempt) {
+        if (!poll(polledUs)) {
+            syncCmdWaiting = false;
+            return false;
+        }
+        if (syncCmdDone) {
+            const uint32_t copyLen = syncRspLen < rspCap ? syncRspLen : rspCap;
+            if (rspOut && copyLen) __builtin_memcpy(rspOut, syncRspBuf, copyLen);
+            rspLenOut = syncRspLen;
+            syncCmdWaiting = false;
+            return true;
+        }
+        if (attempt < timeoutMs) pci.sleepMs(1);
+    }
+    syncCmdWaiting = false;
+    return false;
+}
+
+bool Machine::allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid) {
+    if (q.isActive()) return true;
+    bz::ScdQueueCfgCmd cmd{};
+    cmd.operation = bz::scd_queue_op::add;
+    cmd.u.add.staMask = staMask;
+    cmd.u.add.tid = tid;
+    cmd.u.add.flags = 0u;
+    cmd.u.add.cbSize = bz::encodeTfdCbSize(bz::TxQueue::capacity);
+    cmd.u.add.bcDramAddr = q.bcTblDma();
+    cmd.u.add.tfdqDramAddr = q.dmaAddr();
+
+    bz::TxQueueCfgRsp rsp{};
+    uint32_t rspLen = 0;
+    if (!sendSyncCmd(bz::mld_cmd::grpDataPath, bz::mld_cmd::scdQueueConfig,
+                     &cmd, sizeof(cmd), &rsp, sizeof(rsp), rspLen) ||
+        rspLen < sizeof(rsp) || rsp.queueNumber == 0) {
+        return false;
+    }
+    q.activate(rsp.queueNumber, rsp.writePointer);
+    return true;
+}
+
+bool Machine::freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid) {
+    if (!q.isActive()) return true;
+    bz::ScdQueueCfgCmd cmd{};
+    cmd.operation = bz::scd_queue_op::remove;
+    cmd.u.remove.staMask = staMask;
+    cmd.u.remove.tid = tid;
+    uint32_t rspLen = 0;
+    const bool ok = !faulted && sendSyncCmd(bz::mld_cmd::grpDataPath, bz::mld_cmd::scdQueueConfig,
+                                            &cmd, sizeof(cmd), nullptr, 0, rspLen);
+    q.deactivate();
+    return ok;
+}
+
+bool Machine::sendRuntimeFwConfig() {
+    const uint32_t validTxAnt = ((phyConfig >> 16) & 0xfu) ? ((phyConfig >> 16) & 0xfu) : 3u;
+    const uint32_t validRxAnt = ((phyConfig >> 20) & 0xfu) ? ((phyConfig >> 20) & 0xfu) : 3u;
+    uint16_t seq = 0;
+
+    // Verified against Linux mld/fw.c:443-564:
+    bz::MccUpdateCmd mcc{};
+    mcc.mcc = uint16_t((uint16_t('Z') << 8) | uint16_t('Z')); // 0x5a5a
+    mcc.sourceId = 0x10u; // MCC_SOURCE_GET_CURRENT
+    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
+                        sizeof(mcc), seq)) {
+        return false;
+    }
+
+    bz::TxAntCfgCmd ant{validTxAnt};
+    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::txAntConfig,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&ant),
+                        sizeof(ant), seq)) {
+        return false;
+    }
+
+    bz::SocConfigCmd soc{1u, 0u};
+    if (!cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::socConfig,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&soc),
+                        sizeof(soc), seq)) {
+        return false;
+    }
+
+    bz::RfhQueueConfigCmd rfh{0, 0, 0, 0};
+    if (!cmdRing.submit(pci, bz::mld_cmd::grpDataPath, bz::mld_cmd::rfhQueueConfig,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&rfh),
+                        sizeof(rfh), seq)) {
+        return false;
+    }
+
+    bz::ScanConfigV5 scanCfg{0, 0, 0, 0, validTxAnt, validRxAnt};
+    if (!cmdRing.submit(pci, bz::scan_cmd::grpLong, bz::scan_cmd::scanCfg,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&scanCfg),
+                        sizeof(scanCfg), seq)) {
+        return false;
+    }
+
+    bz::DevicePowerCmd power{0u, 0u}; // CAM mode, legacy group 0x00 (NOT grpLong 0x01)
+    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::powerTable,
+                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&power),
+                        sizeof(power), seq)) {
+        return false;
+    }
+
+    fwConfigSent = true;
     return true;
 }
 
@@ -128,6 +269,16 @@ bool Machine::subscribe(Signal signal) {
 void Machine::handleRx(const bz::RxMessage &msg) {
     if (faulted) return;
 
+    if (syncCmdWaiting && !msg.notification && msg.sequence == syncCmdSeq) {
+        const uint32_t copyLen =
+            msg.payloadLen < sizeof(syncRspBuf) ? msg.payloadLen : uint32_t(sizeof(syncRspBuf));
+        if (msg.payload && copyLen) __builtin_memcpy(syncRspBuf, msg.payload, copyLen);
+        syncRspLen = msg.payloadLen;
+        syncCmdDone = true;
+        cmdRing.acknowledge(msg.sequence);
+        return;
+    }
+
     if (msg.notification && msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::cmdAliveNtfy) {
         if (boot.completeAlive(msg.payload, msg.payloadLen) != bz::BootStatus::Ok) {
             faulted = true;
@@ -151,26 +302,63 @@ void Machine::handleRx(const bz::RxMessage &msg) {
 
     if (msg.notification && msg.groupId == bz::cmdGroupRegNvm &&
         msg.cmd == bz::cmdPnvmInitCompleteNtfy) {
-        uint16_t seq = 0;
-        if (!pnvm.completeNotification(msg) ||
-            !mld.openStationMac(session.stationAddress(), seq)) {
+        if (!pnvm.completeNotification(msg)) {
             faulted = true;
             return;
+        }
+        // Verified against Linux mld/fw.c:261-345: send INIT_EXTENDED_CFG + PHY_CONFIGURATION_CMD
+        // and wait for INIT_COMPLETE_NOTIF (0x00/0x04) before runtime config and MAC_CONFIG_CMD.
+        uint16_t seq = 0;
+        bz::InitExtendedCfgCmd extCfg{1u << 2}; // IWL_INIT_NVM
+        bz::PhyCfgCmdV3 phyCfg{phyConfig, calibFlowTrigger, calibEventTrigger, {0, 0, 0, 0}};
+        if (!cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::initExtendedCfg,
+                            bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&extCfg),
+                            sizeof(extCfg), seq) ||
+            !cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::phyConfig,
+                            bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&phyCfg),
+                            sizeof(phyCfg), seq)) {
+            faulted = true;
+        }
+        return;
+    }
+
+    if (msg.notification && msg.groupId == bz::mld_cmd::grpLegacy &&
+        msg.cmd == bz::mld_cmd::initCompleteNotif) {
+        if (initCompleteSeen) return;
+        initCompleteSeen = true;
+        if (!sendRuntimeFwConfig() || !mld.openStationMac(session.stationAddress(), macOpenSeq)) {
+            faulted = true;
+            return;
+        }
+        macOpenPending = true;
+        return;
+    }
+
+    if (!msg.notification && macOpenPending && msg.sequence == macOpenSeq) {
+        cmdRing.acknowledge(msg.sequence);
+        macOpenPending = false;
+        if (msg.payload && msg.payloadLen >= sizeof(uint32_t)) {
+            uint32_t status = 0;
+            __builtin_memcpy(&status, msg.payload, sizeof(status));
+            if (status != 0) {
+                faulted = true;
+                return;
+            }
         }
         ready = true;
         return;
     }
 
-    if (!msg.notification && msg.groupId == bz::cmdGroupLegacy &&
-        msg.cmd == bz::data_cmd::txCmd) {
+    if (msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::data_cmd::txCmd) {
         Ticket ticket{};
         TxResult result = TxResult::Failed;
-        if (txQueue.complete(msg, ticket, result)) {
+        if (txQueue.complete(msg, ticket, result) || dataTxQueue.complete(msg, ticket, result)) {
             session.completed(ticket, result);
             return;
         }
 #ifdef WA_AWDL
-        if (directTxQueue.complete(msg, ticket, result)) {
+        if (directAuxQueue.complete(msg, ticket, result) ||
+            directTxQueue.complete(msg, ticket, result)) {
             session.completed(ticket, result);
             return;
         }
@@ -246,9 +434,17 @@ void Machine::handleRx(const bz::RxMessage &msg) {
 bool Machine::prepare(Flow, const Profile &ap, ChannelSpec target) {
     if (!ready || faulted || target != ap.channel) return false;
 #ifdef WA_AWDL
-    if (awdl.hasLink() && !awdl.leaveChannel()) return false;
+    if (awdl.hasLink() && !leaveAwdlChannel()) return false;
 #endif
-    return mld.prepare(ap, target);
+    if (!mld.prepare(ap, target)) return false;
+    if (!allocFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt) ||
+        !allocFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be)) {
+        freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be);
+        freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt);
+        mld.clear();
+        return false;
+    }
+    return true;
 }
 
 bool Machine::bind(uint16_t aid, const Wmm &params, const LinkPhy &phy) {
@@ -275,6 +471,7 @@ Offer Machine::send(Ticket t, uint64_t, ChannelSpec ch, const uint8_t *bytes, un
     uint32_t rate = 0;
 
     const bool isData = (bytes[0] & 0x0cu) == 0x08u;
+    const bool isQosData = (bytes[0] & 0x8cu) == 0x88u;
     if (!isData || t.kind != Kind::Network || !mld.isAssociated()) {
         flags |= bz::tx_flags::highPri;
     }
@@ -282,16 +479,20 @@ Offer Machine::send(Ticket t, uint64_t, ChannelSpec ch, const uint8_t *bytes, un
         flags |= bz::tx_flags::cmdRate;
         rate = ((ch.band == 2) ? bz::rate_v2::modCck : bz::rate_v2::modOfdm) | bz::rate_v2::antAb;
     }
-    return txQueue.submit(pci, t, bytes, uint16_t(n), rate, flags, 0);
+    bz::TxQueue &q = (isQosData && mld.isAssociated() && dataTxQueue.isActive()) ? dataTxQueue : txQueue;
+    return q.submit(pci, t, bytes, uint16_t(n), rate, flags, 0);
 }
 
 bool Machine::clear() {
     if (!empty()) return false;
 #ifdef WA_AWDL
-    // Tear down AWDL LINK 3 before station PHY 0 is removed so no link references a deleted PHY.
-    if (awdl.hasLink() && !awdl.leaveChannel()) return false;
+    // Tear down AWDL LINK 3 (and its TVQM queue) before station PHY 0 is removed.
+    if (awdl.hasLink() && !leaveAwdlChannel()) return false;
 #endif
-    return mld.clear();
+    // Remove dynamic TVQM queues BEFORE MldController::clear() sends STA_REMOVE(0).
+    const bool qDataOk = freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be);
+    const bool qMgmtOk = freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt);
+    return mld.clear() && qDataOk && qMgmtOk;
 }
 
 bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) {
@@ -307,8 +508,28 @@ bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) 
 bool Machine::poll(uint64_t now) {
     polledUs = now;
     if (faulted) return false;
-    if (irqActive && io) {
-        irqObserved = io->interrupts();
+    if (!ready) pci.read32(bz::csr::gpCntrl, lastGpCntrl);
+
+    // Verified against Linux pcie/rx.c:1199-1209: wait for hardware ALIVE IRQ BIT(0)
+    // before restocking the RX ring for the first time.
+    if (!rxRestocked) {
+        uint32_t status = 0;
+        const uint32_t causeReg = useMsix ? bz::csr::msixHwIntCausesAd : bz::csr::intStatus;
+        const uint32_t aliveBit = useMsix ? bz::csr::msixHwAliveBit : bz::csr::intBitAlive;
+        if (!pci.read32(causeReg, status)) {
+            faulted = true;
+            return false;
+        }
+        lastCsrInt = status;
+        if ((status & aliveBit) == 0) return !faulted;
+        if (!pci.write32(causeReg, status) || !rxRing.restockAll(pci)) {
+            faulted = true;
+            return false;
+        }
+        aliveIrqSeen = true;
+        rxRestocked = true;
+    } else {
+        if (irqActive && io) irqObserved = io->interrupts();
         if (useMsix) {
             uint32_t fh = 0, hw = 0;
             if (!pci.read32(bz::csr::msixFhIntCausesAd, fh) ||
@@ -316,6 +537,7 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
+            if (!ready && hw) lastCsrInt = hw;
             if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
             if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
         } else {
@@ -324,9 +546,11 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
+            if (!ready && bits) lastCsrInt = bits;
             if (bits) pci.write32(bz::csr::intStatus, bits);
         }
     }
+
     const int delivered = rxRing.poll(pci, &Machine::rxEntry, this);
     if (delivered < 0) {
         faulted = true;
@@ -349,7 +573,7 @@ Submission Machine::startScan(const ScanWork &work) {
     if (!ready || faulted) return Submission::Fault;
     if (work.home.primary && !card.region.permits(work.home)) return Submission::Refused;
 #ifdef WA_AWDL
-    if (awdl.hasLink() && !awdl.leaveChannel()) return Submission::Fault;
+    if (awdl.hasLink() && !leaveAwdlChannel()) return Submission::Fault;
 #endif
     uint16_t seq = 0;
     const Submission sub =
@@ -365,6 +589,42 @@ bool Machine::cancelScan(uint64_t id) {
 }
 
 #ifdef WA_AWDL
+bool Machine::leaveAwdlChannel() {
+    const bool qOk = freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be);
+    return awdl.leaveChannel() && qOk;
+}
+
+bool Machine::installAuxSta(const MacAddress &local) {
+    if (auxStaInstalled) return true;
+    bz::AuxStaCmd aux{};
+    aux.staId = bz::awdl_id::auxStaId;
+    aux.lmacId = 0u;
+    __builtin_memcpy(aux.macAddr, local.bytes, 6);
+    uint32_t rspLen = 0;
+    if (!sendSyncCmd(bz::mld_cmd::grpMacConf, bz::mld_cmd::auxSta,
+                     &aux, sizeof(aux), nullptr, 0, rspLen)) {
+        return false;
+    }
+    auxStaInstalled = true;
+    if (!allocFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::mgmt)) {
+        removeAuxSta();
+        return false;
+    }
+    return true;
+}
+
+bool Machine::removeAuxSta() {
+    const bool qOk =
+        freeFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::mgmt);
+    if (!auxStaInstalled) return qOk;
+    bz::RemoveStaCmd rm{bz::awdl_id::auxStaId};
+    uint32_t rspLen = 0;
+    const bool rmOk = !faulted && sendSyncCmd(bz::mld_cmd::grpMacConf, bz::mld_cmd::staRemove,
+                                              &rm, sizeof(rm), nullptr, 0, rspLen);
+    auxStaInstalled = false;
+    return qOk && rmOk;
+}
+
 bool Machine::acceptsVisit(ChannelSpec home, const VisitPlan &plan, bool) const {
     const uint64_t stop = visitStopAt(home, plan);
     return stop > plan.start && (stop - plan.start) >= minUsableVisitUs;
@@ -375,7 +635,19 @@ SettingResult Machine::identity(const MacAddress &local, bool on) {
         local == session.stationAddress()) {
         return {Setting::Refused};
     }
-    return awdl.setIdentity(local, on);
+    if (on) {
+        const SettingResult res = awdl.setIdentity(local, true);
+        if (res.state != Setting::Applied) return res;
+        if (!installAuxSta(local)) {
+            awdl.setIdentity(local, false);
+            return {Setting::Fault};
+        }
+        return res;
+    }
+    if (!directAuxQueue.empty() || !directTxQueue.empty()) return {Setting::Refused};
+    if (awdl.hasLink() && !leaveAwdlChannel()) return {Setting::Fault};
+    if (!removeAuxSta()) return {Setting::Fault};
+    return awdl.setIdentity(local, false);
 }
 
 Submission Machine::begin(const VisitRequest &request) {
@@ -414,12 +686,12 @@ void Machine::closed(uint64_t id) {
 }
 
 bool Machine::finishVisit() {
-    if (!directTxQueue.empty()) return true;
+    if (!directAuxQueue.empty() || !directTxQueue.empty()) return true;
     const ChannelSpec home = directVisit.home;
     const ChannelSpec listening = home.primary ? ChannelSpec{} : visitTuned;
     if (home.primary && awdl.hasLink()) {
-        // Returning from off-home MCC excursion: release PHY 2 / LINK 3 / STA 10 so station PHY 0 owns the air.
-        if (!awdl.leaveChannel()) {
+        // Returning from off-home MCC excursion: release TVQM queue + PHY 2 / LINK 3 / STA 10.
+        if (!leaveAwdlChannel()) {
             faulted = true;
             return false;
         }
@@ -441,7 +713,12 @@ bool Machine::progressVisit(uint64_t now) {
     const bool reuseStandalone = !directVisit.home.primary && directVisit.retained == target &&
                                  awdl.hasLink() && awdl.channel() == target;
     if (!reuseStandalone) {
-        if (!directTxQueue.empty()) return true;
+        if (!directAuxQueue.empty() || !directTxQueue.empty()) return true;
+        if (directTxQueue.isActive() &&
+            !freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+            faulted = true;
+            return false;
+        }
         if (!awdl.tune(target, directVisit.home)) {
             faulted = true;
             return false;
@@ -462,20 +739,48 @@ PeerReply Machine::bindPeer(const PeerIdentity &peer) {
 
 PeerReply Machine::releasePeer(const PeerIdentity &peer) {
     if (!ready || faulted) return PeerResult::Fault;
-    return awdl.releasePeer(peer, directTxQueue.empty());
+    const bool directEmpty = directAuxQueue.empty() && directTxQueue.empty();
+    const bool isActive = awdl.hasActiveSta() &&
+                          awdl.activeFlow().owner == peer.flow.owner &&
+                          awdl.activeFlow().path == peer.flow.path;
+    if (isActive) {
+        if (!directEmpty) return PeerResult::Pending;
+        if (!freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+            return PeerResult::Fault;
+        }
+    }
+    return awdl.releasePeer(peer, directEmpty);
 }
 
 bool Machine::peerReady(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) const {
     const ChannelSpec actual = directVisit.id ? visitTuned : session.station().home();
     return ready && !faulted && !visitReturning && !scanner.isRunning() && actual.primary &&
-           actual == window && awdl.peerReady(peer, window, phy);
+           actual == window && directTxQueue.isActive() && awdl.peerReady(peer, window, phy);
 }
 
 PeerReply Machine::preparePeer(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) {
     if (!ready || faulted || scanner.isRunning()) return PeerResult::Refused;
     const ChannelSpec actual = directVisit.id ? visitTuned : session.station().home();
     if (!actual.primary || actual != window || visitReturning) return PeerResult::Pending;
-    return awdl.preparePeer(peer, window, session.station().home(), phy, directTxQueue.empty());
+    const bool directEmpty = directAuxQueue.empty() && directTxQueue.empty();
+    const bool sameActivePeer = awdl.hasActiveSta() &&
+                                awdl.activeFlow().owner == peer.flow.owner &&
+                                awdl.activeFlow().path == peer.flow.path;
+    const bool willRemoveSta =
+        awdl.hasActiveSta() && (!awdl.hasLink() || awdl.channel() != window || !sameActivePeer);
+    if (willRemoveSta) {
+        if (!directEmpty) return PeerResult::Pending;
+        if (!freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+            return PeerResult::Fault;
+        }
+    }
+    const PeerReply reply = awdl.preparePeer(peer, window, session.station().home(), phy, directEmpty);
+    if (reply.result == PeerResult::Applied && awdl.hasActiveSta() && !directTxQueue.isActive()) {
+        if (!allocFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+            return PeerResult::Fault;
+        }
+    }
+    return reply;
 }
 
 Offer Machine::transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
@@ -505,19 +810,25 @@ Offer Machine::transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
 
     // On same-channel home operation, lazily bind virtual BSS_STA LINK 3 to Station PHY 0.
     if (!directVisit.id && (!awdl.hasLink() || awdl.channel() != where)) {
+        if (directTxQueue.isActive() &&
+            !freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+            return Offer::Fault;
+        }
         if (!awdl.tune(where, where)) return Offer::Fault;
     }
 
-    // All AWDL frames are unencrypted; control/announcements/MIs/multicast use explicit basic rate,
-    // while active STA 10 unicast data uses firmware TLC v6 (HE80/VHT80/HT).
+    // All AWDL frames are unencrypted; announcements/MIs/multicast use internal AUX STA 11
+    // (TID 15, explicit basic rate), while active STA 10 unicast data uses peer TVQM queue + TLC v6.
     uint16_t flags = bz::tx_flags::encryptDis;
     uint32_t rate = 0;
     const bool tlcData = task.kind == Kind::Network && awdl.hasActiveSta() &&
+                         directTxQueue.isActive() &&
                          awdl.activeFlow().owner == task.owner &&
                          awdl.activeFlow().path.peer == task.path.peer;
     if (!tlcData) {
         flags |= bz::tx_flags::highPri | bz::tx_flags::cmdRate;
         rate = ((where.band == 2) ? bz::rate_v2::modCck : bz::rate_v2::modOfdm) | bz::rate_v2::antAb;
+        return directAuxQueue.submit(pci, task, bytes, uint16_t(n), rate, flags, 0);
     }
     return directTxQueue.submit(pci, task, bytes, uint16_t(n), rate, flags, 0);
 }
@@ -541,11 +852,22 @@ bool Machine::shutdown(Cause reason) {
     }
     scanner.reset();
 #ifdef WA_AWDL
-    const bool awdlClosed = (!ready || faulted) ? true : awdl.close();
+    bool awdlClosed = true;
+    if (ready && !faulted) {
+        awdlClosed = freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be) &&
+                     awdlClosed;
+        awdlClosed = removeAuxSta() && awdlClosed;
+        awdlClosed = awdl.close() && awdlClosed;
+    }
 #else
     const bool awdlClosed = true;
 #endif
-    const bool closed = (!ready || faulted) ? true : mld.closeStationMac();
+    bool closed = true;
+    if (ready && !faulted) {
+        closed = freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be) && closed;
+        closed = freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt) && closed;
+        closed = mld.closeStationMac() && closed;
+    }
     pnvm.reset();
     const bool stopped = boot.stop();
     bool dmaDrained = true;
@@ -556,16 +878,25 @@ bool Machine::shutdown(Cause reason) {
     }
 #ifdef WA_AWDL
     directTxQueue.reset();
+    directAuxQueue.reset();
+    auxStaInstalled = false;
     directVisit = {};
     stopUs = 0;
     visitTuned = {};
     visitReturning = false;
     visitRestored = false;
 #endif
+    dataTxQueue.reset();
     txQueue.reset();
     rxRing.reset();
     cmdRing.reset();
     ready = false;
+    rxRestocked = false;
+    aliveIrqSeen = false;
+    initCompleteSeen = false;
+    fwConfigSent = false;
+    macOpenPending = false;
+    syncCmdWaiting = false;
     scanHome = {};
     return stopping && irqStopped && awdlClosed && closed && stopped && dmaDrained &&
            session.quiet();

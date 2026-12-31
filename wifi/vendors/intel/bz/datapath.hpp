@@ -10,7 +10,7 @@ namespace wa::intel::bz {
 
 namespace data_cmd {
 constexpr uint8_t txCmd = 0x1c;          // grpLegacy, cmd_ver 12, notif_ver 9
-constexpr uint8_t rxMpduCmd = 0xc0;      // grpLegacy RX notification
+constexpr uint8_t rxMpduCmd = 0xc1;      // grpLegacy RX notification (REPLY_RX_MPDU_CMD)
 constexpr uint8_t baNotifCmd = 0xc5;     // grpLegacy RX notification
 } // namespace data_cmd
 
@@ -218,10 +218,12 @@ uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len);
 bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
                   Gp2RxClock &clock, DecodedRxMpdu &out);
 
-// Gen3 TFH data/management TX queue (256 slots x 256 B TFD, TX_CMD v12).
+// Gen3 TFH data/management TVQM TX queue (256 slots x 256 B TFD + 8 KiB BZ byte-count table).
 class TxQueue {
 public:
     static constexpr uint32_t capacity = 256;
+    static constexpr uint32_t bcTblEntries = 4096;
+    static constexpr uint32_t bcTblBytes = bcTblEntries * sizeof(uint16_t);
     static constexpr uint32_t maxFrameBytes = 4096 - sizeof(CmdHeader) - sizeof(TxCmdV12);
 
 private:
@@ -232,27 +234,33 @@ private:
     };
 
     DmaAllocator &dma;
-    uint32_t queueId = 1;
+    uint32_t queueId = 0;
     DmaBlock tfdRing{};
+    DmaBlock bcTbl{};
     DmaBlock buffers[capacity]{};
     Slot slots[capacity]{};
     uint32_t writePtr = 0;
     uint32_t pendingCount = 0;
     bool allocated = false;
+    bool active = false;
 
 public:
-    explicit TxQueue(DmaAllocator &allocator, uint32_t qid = 1) : dma(allocator), queueId(qid) {}
+    explicit TxQueue(DmaAllocator &allocator, uint32_t qid = 0) : dma(allocator), queueId(qid) {}
     TxQueue(const TxQueue &) = delete;
     TxQueue &operator=(const TxQueue &) = delete;
 
     bool init();
+    void activate(uint32_t fwQueueId, uint32_t initialWritePtr);
+    void deactivate();
     void reset();
     Offer submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
                  uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp = 0);
     bool complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult);
 
     uint64_t dmaAddr() const { return tfdRing.io; }
+    uint64_t bcTblDma() const { return bcTbl.io; }
     uint32_t id() const { return queueId; }
+    bool isActive() const { return active; }
     uint32_t pending() const { return pendingCount; }
     bool empty() const { return pendingCount == 0; }
 };

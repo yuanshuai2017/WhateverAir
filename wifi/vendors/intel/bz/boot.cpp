@@ -32,6 +32,12 @@ bool validChunks(const FirmwareChunk *chunks, unsigned count, bool required) {
     }
     return true;
 }
+
+bool writeUmacPrphBoot(Pci &pci, uint32_t offset, uint32_t value) {
+    const uint32_t addr =
+        ((offset + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
+    return pci.write32(csr::hbusTargPrphWaddr, addr) && pci.write32(csr::hbusTargPrphWdat, value);
+}
 } // namespace
 
 bool Boot::setBits(uint32_t reg, uint32_t mask) {
@@ -95,17 +101,19 @@ void Boot::readPermanentMac() {
 }
 
 void Boot::freeTransientImages() {
+    // Verified against Linux pcie/ctxt-info-v2.c:396-416: IML/UMAC/LMAC sections are transient,
+    // while paging (virtualImg) blocks MUST remain resident in DRAM until teardown!
     dma.free(imlBlock);
     for (unsigned i = 0; i < umacAllocated; ++i) dma.free(umacBlocks[i]);
     umacAllocated = 0;
     for (unsigned i = 0; i < lmacAllocated; ++i) dma.free(lmacBlocks[i]);
     lmacAllocated = 0;
-    for (unsigned i = 0; i < pagingAllocated; ++i) dma.free(pagingBlocks[i]);
-    pagingAllocated = 0;
 }
 
 void Boot::freeAllDma() {
     freeTransientImages();
+    for (unsigned i = 0; i < pagingAllocated; ++i) dma.free(pagingBlocks[i]);
+    pagingAllocated = 0;
     dma.free(ctxtInfo);
     dma.free(prphInfo);
     dma.free(prphScratch);
@@ -127,12 +135,13 @@ BootStatus Boot::fail(BootStatus err) {
     return err;
 }
 
-BootStatus Boot::start(const BootImages &images, const RingAddrs &rings) {
+BootStatus Boot::start(const BootImages &images, const RingAddrs &rings, bool useMsix) {
     if (opened || mapped || state.kicked) return BootStatus::InvalidInput;
     state = {};
+    msixMode = useMsix;
 
-    const uint16_t mtrSize = encodeRingCbSize(rings.cmdQueueEntries);
-    const uint16_t mcrSize = encodeRingCbSize(rings.rxRingEntries);
+    const uint16_t mtrSize = encodeTfdCbSize(rings.cmdQueueEntries);
+    const uint16_t mcrSize = encodeRxCbSize(rings.rxRingEntries);
     if (!images.iml || !images.imlLen ||
         !validChunks(images.lmac, images.lmacCount, true) ||
         !validChunks(images.umac, images.umacCount, true) ||
@@ -166,6 +175,16 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings) {
     if (!pci.read32(csr::gpCntrl, gp)) return fail(BootStatus::IoFailed);
     if ((gp & csr::gpHwRfKillSw) == 0) return fail(BootStatus::RfKill);
 
+    // Read permanent MAC before writing CSR_GIO_REG (0x03c overlaps macAddr1Strap).
+    readPermanentMac();
+
+    // Verified against Linux pcie/trans-gen2.c:20-57,262-291,555-601 & pcie/trans.c:203-215:
+    // BZ pre-kick sequence: SW reset -> prepareCardHw -> APM/GIO L0s disable -> activateNic ->
+    // int coalescing (low byte 0x40) -> MAC shadow regs -> UREG_CHICK + FW-load interrupt mask.
+    if (!setBits(csr::gpCntrl, csr::gpSwReset)) return fail(BootStatus::IoFailed);
+    pci.sleepMs(10);
+    if (!prepareCardHw()) return fail(BootStatus::OwnershipTimeout);
+
     if (!pci.write32(csr::ucodeDrvGp1Clr, csr::ucodeSwBitRfkill | csr::ucodeCmdBlocked) ||
         !pci.write32(csr::intStatus, 0xffffffffu)) {
         return fail(BootStatus::IoFailed);
@@ -173,12 +192,39 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings) {
 
     if (!setBits(csr::gioChickenBits, csr::gioL1aNoL0sRx) ||
         !setBits(csr::dbgHpetMem, csr::dbgHpetMemVal) ||
-        !setBits(csr::hwIfConfig, csr::hapWake)) {
+        !setBits(csr::hwIfConfig, csr::hapWake) ||
+        !setBits(csr::gioReg, csr::gioL0sDisabled)) {
         return fail(BootStatus::IoFailed);
     }
 
     if (!activateNic()) return fail(BootStatus::ActivateTimeout);
-    readPermanentMac();
+
+    uint32_t coal = 0;
+    if (!pci.read32(csr::intCoalescing, coal) ||
+        !pci.write32(csr::intCoalescing, (coal & 0xffffff00u) | csr::hostIntTimeoutDef) ||
+        !setBits(csr::macShadowRegCtrl, csr::macShadowRegEnable)) {
+        return fail(BootStatus::IoFailed);
+    }
+
+    if (useMsix) {
+        bool ok = writeUmacPrphBoot(pci, csr::uregChick, csr::uregChickMsixEnable) &&
+                  pci.write32(csr::msixRxIvarAdReg, 0x00000080u);
+        for (uint32_t off = 0; ok && off < 32u; off += 4u) {
+            ok = pci.write32(csr::msixIvarAdReg + off, csr::msixNonAutoClearWord);
+        }
+        ok = ok &&
+             pci.write32(csr::msixHwIntCausesAd, 0xffffffffu) &&
+             pci.write32(csr::msixFhIntCausesAd, 0xffffffffu) &&
+             pci.write32(csr::msixHwIntMaskAd, ~csr::msixHwAliveBit) &&
+             pci.write32(csr::msixFhIntMaskAd, ~csr::msixFhInitMask);
+        if (!ok) return fail(BootStatus::IoFailed);
+    } else {
+        if (!writeUmacPrphBoot(pci, csr::uregChick, csr::uregChickMsiEnable) ||
+            !pci.write32(csr::intStatus, 0xffffffffu) ||
+            !pci.write32(csr::intMask, csr::intFwLoadMask)) {
+            return fail(BootStatus::IoFailed);
+        }
+    }
 
     // Allocate and populate Context Info v2 structures matching Linux iwl_pcie_ctxt_info_v2_alloc.
     prphScratch = dma.allocate(sizeof(PrphScratch), 4096);
@@ -239,11 +285,13 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings) {
     ci.mcrSize = mcrSize;
     __builtin_memcpy(ctxtInfo.cpu, &ci, sizeof(ci));
 
-    // Kick firmware self-load (iwl_pcie_ctxt_info_v2_kick).
+    // Kick firmware self-load + ROM start (pcie/ctxt-info-v2.c:371-379 & pcie/trans-gen2.c:595-601).
     if (!write64(csr::ctxtInfoAddr, ctxtInfo.io) ||
         !write64(csr::imlDataAddr, imlBlock.io) ||
         !pci.write32(csr::imlSizeAddr, images.imlLen) ||
-        !setBits(csr::ctxtInfoBootCtrl, csr::autoFuncBootEna)) {
+        !setBits(csr::ctxtInfoBootCtrl, csr::autoFuncBootEna) ||
+        !pci.write32(csr::funcScratch, csr::funcScratchInit) ||
+        !setBits(csr::gpCntrl, csr::gpRomStart)) {
         return fail(BootStatus::IoFailed);
     }
 
@@ -274,6 +322,10 @@ BootStatus Boot::completeAlive(const uint8_t *payload, unsigned len) {
 bool Boot::stop() {
     bool ok = true;
     if (mapped) {
+        if (msixMode) {
+            ok = pci.write32(csr::msixFhIntMaskAd, 0xffffffffu) && ok;
+            ok = pci.write32(csr::msixHwIntMaskAd, 0xffffffffu) && ok;
+        }
         ok = pci.write32(csr::intMask, 0) && ok;
         ok = setBits(csr::gpCntrl, csr::gpSwReset) && ok;
         pci.sleepMs(10);

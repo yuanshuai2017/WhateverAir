@@ -23,7 +23,9 @@
       "intel/ibt-0190-0291-usb.ddc": "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7",
       "intel/ibt-0190-0291-usb.sfi": "dd04fbbd6fcb32ba84bd443a2783ee24da5ba00910145579a49920554db523bf",
       "intel/ibt-0190-0291.ddc": "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
-      "intel/ibt-0190-0291.sfi": "cd4c9958d483ec7f2b3ba9decfa4f4d3448113c1f6fc178e46d1fe40bc8db087"
+      "intel/ibt-0190-0291.sfi": "cd4c9958d483ec7f2b3ba9decfa4f4d3448113c1f6fc178e46d1fe40bc8db087",
+      "intel/ibt-0291-0291.ddc": "e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7",
+      "intel/ibt-0291-0291.sfi": "bb816f7c74390073d5c410dc666a7e5b157da8c665a996d1f9fd3a678df21adf"
     }
   },
   "linux": {

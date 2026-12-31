@@ -65,7 +65,7 @@ bool AwdlController::sendMac(CtxtAction action, uint16_t &seq) {
     req.wifiGen.heSupport = 1;
     req.client.isAssoc = (action == CtxtAction::Remove) ? 0 : 1;
     req.client.assocId = (action == CtxtAction::Remove) ? 0 : 1;
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::macConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -75,9 +75,11 @@ bool AwdlController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
     req.action = uint32_t(action);
     if (action != CtxtAction::Remove) {
         if (!encodeChannelInfo(ch, req.ci)) return false;
-        req.lmacId = (ch.band == 2) ? 0u : 1u;
+        // Verified against Linux mld/phy.c:141-171: lmac_id=0 and secondary_ctrl_chnl_loc = ctrl_pos ^ 4.
+        req.lmacId = 0u;
+        req.secondaryCtrlChnlLoc = uint8_t(req.ci.ctrlPos ^ 0x4u);
     }
-    return cmd.submit(pci, mld_cmd::grpLong, mld_cmd::phyContext, mld_cmd::phyContextVer,
+    return cmd.submit(pci, mld_cmd::grpLegacy, mld_cmd::phyContext, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -102,7 +104,7 @@ bool AwdlController::sendLink(CtxtAction action, uint32_t phyId, ChannelSpec ch,
         __builtin_memcpy(req.refBssidAddr, bssid.bytes, 6);
         __builtin_memcpy(req.ibssBssidAddr, bssid.bytes, 6);
     }
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::linkConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -118,7 +120,7 @@ bool AwdlController::sendSta(const MacAddress &remote, const LinkPhy &phy, uint1
     req.ackEnabled = 1u;
     req.txAmpduSpacing = 4u; // 2 us spacing
     req.txAmpduMaxSize = phy.he() ? 7u : (phy.vht() ? 6u : 3u);
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::staConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -155,7 +157,7 @@ bool AwdlController::sendTlc(const LinkPhy &phy, uint16_t &seq) {
         req.mode = tlc_mode::nonHt;
     }
 
-    return cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::tlcConfig, awdl_cmd::tlcConfigVer,
+    return cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::tlcConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -168,7 +170,7 @@ bool AwdlController::clearStaAndBa() {
         req.u.remove.staIdMask = 1u << awdl_id::primaryStaId;
         req.u.remove.tid = tid;
         if (!cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::rxBaidConfig,
-                        awdl_cmd::rxBaidConfigVer, reinterpret_cast<const uint8_t *>(&req),
+                        mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&req),
                         sizeof(req), seq)) {
             return false;
         }
@@ -178,7 +180,7 @@ bool AwdlController::clearStaAndBa() {
 
     if (staInstalled) {
         RemoveStaCmd rm{awdl_id::primaryStaId};
-        if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staRemove, mld_cmd::staRemoveVer,
+        if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staRemove, mld_cmd::wireVersion,
                         reinterpret_cast<const uint8_t *>(&rm), sizeof(rm), seq)) {
             return false;
         }
@@ -417,7 +419,7 @@ Setting AwdlController::agreement(const Agreement &a, bool enable) {
             req.u.remove.tid = a.flow.path.tid;
             uint16_t seq = 0;
             if (!cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::rxBaidConfig,
-                            awdl_cmd::rxBaidConfigVer, reinterpret_cast<const uint8_t *>(&req),
+                            mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&req),
                             sizeof(req), seq)) {
                 return Setting::Fault;
             }
@@ -439,7 +441,7 @@ Setting AwdlController::agreement(const Agreement &a, bool enable) {
     req.u.alloc.ssn = a.head;
     req.u.alloc.winSize = a.width;
     uint16_t seq = 0;
-    if (!cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::rxBaidConfig, awdl_cmd::rxBaidConfigVer,
+    if (!cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::rxBaidConfig, mld_cmd::wireVersion,
                     reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
         return Setting::Fault;
     }

@@ -14,6 +14,7 @@ constexpr uint8_t cmdAliveNtfy = 0x01;
 constexpr uint8_t cmdPnvmInitCompleteNtfy = 0xfe;
 constexpr uint16_t seqRxNotificationBit = 0x8000u;
 constexpr uint32_t rxFrameSizeMask = 0x3fffu;
+constexpr uint32_t rxFrameInvalid = 0x55550000u; // FH_RSCSR_FRAME_INVALID
 constexpr uint8_t rxCdFlagFragmented = 1u << 0;
 
 struct __attribute__((packed)) TfhTb {

@@ -47,7 +47,8 @@ bool encodeChannelInfo(ChannelSpec spec, FwChannelInfo &out) {
 
     out.band = (spec.band == 2) ? phy_band::ghz24 : phy_band::ghz5;
     out.width = width;
-    out.channel = spec.center;
+    // Verified against Linux mld/phy.c:146: ci.channel is ALWAYS the primary channel number.
+    out.channel = spec.primary;
 
     if (spec.widthMHz == 20) {
         if (spec.primary != spec.center) return false;
@@ -78,7 +79,7 @@ bool MldController::sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool 
     req.wifiGen.heSupport = heEnabled ? 1 : 0;
     req.client.isAssoc = isAssoc ? 1 : 0;
     req.client.assocId = isAssoc ? aid : 0;
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::macConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -88,9 +89,11 @@ bool MldController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
     req.action = uint32_t(action);
     if (action != CtxtAction::Remove) {
         if (!encodeChannelInfo(ch, req.ci)) return false;
-        req.lmacId = (ch.band == 2) ? 0u : 1u;
+        // Verified against Linux mld/phy.c:141-171: lmac_id=0 and secondary_ctrl_chnl_loc = ctrl_pos ^ 4.
+        req.lmacId = 0u;
+        req.secondaryCtrlChnlLoc = uint8_t(req.ci.ctrlPos ^ 0x4u);
     }
-    return cmd.submit(pci, mld_cmd::grpLong, mld_cmd::phyContext, mld_cmd::phyContextVer,
+    return cmd.submit(pci, mld_cmd::grpLegacy, mld_cmd::phyContext, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -113,7 +116,7 @@ bool MldController::sendLink(CtxtAction action, bool active, const Wmm *wmm, uin
         req.bi = beaconInterval ? beaconInterval : 100u;
         req.dtimInterval = dtimPeriod ? dtimPeriod : 1u;
     }
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::linkConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -129,7 +132,7 @@ bool MldController::sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy
     req.ackEnabled = 1u;
     req.txAmpduSpacing = 4u;  // 2 us minimum spacing
     req.txAmpduMaxSize = phy.he() ? 7u : (phy.vht() ? 6u : 3u);
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::staConfigVer,
+    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
@@ -223,7 +226,7 @@ bool MldController::installKey(bool group, uint8_t slot, const uint8_t *key16) {
     __builtin_memcpy(req.u.add.key, key16, 16);
 
     uint16_t seq = 0;
-    const bool ok = cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::secKeyVer,
+    const bool ok = cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::wireVersion,
                                reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
     erase(&req, sizeof(req));
     if (!ok) return false;
@@ -242,7 +245,7 @@ bool MldController::clear() {
         req.u.remove.staMask = 1u << 0;
         req.u.remove.keyId = 0;
         req.u.remove.keyFlags = sec_key_flags::cipherCcmp;
-        if (!cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::secKeyVer,
+        if (!cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::wireVersion,
                         reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
             return false;
         }
@@ -255,7 +258,7 @@ bool MldController::clear() {
         req.u.remove.staMask = 1u << 0;
         req.u.remove.keyId = slot;
         req.u.remove.keyFlags = sec_key_flags::cipherCcmp | sec_key_flags::mcastKey | sec_key_flags::noTx;
-        if (!cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::secKeyVer,
+        if (!cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::secKey, mld_cmd::wireVersion,
                         reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
             return false;
         }
@@ -264,7 +267,7 @@ bool MldController::clear() {
 
     if (staInstalled) {
         RemoveStaCmd rm{0};
-        if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staRemove, mld_cmd::staRemoveVer,
+        if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staRemove, mld_cmd::wireVersion,
                         reinterpret_cast<const uint8_t *>(&rm), sizeof(rm), seq)) {
             return false;
         }

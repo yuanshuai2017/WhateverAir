@@ -20,8 +20,13 @@ pub struct BzFwChunk {
 pub struct BzUcodeTable {
     pub core_release: u32,
     pub build: u32,
+    pub phy_config: u32,
+    pub calib_flow_trigger: u32,
+    pub calib_event_trigger: u32,
     pub iml: *const u8,
     pub iml_len: u32,
+    pub embedded_pnvm: *const u8,
+    pub embedded_pnvm_len: u32,
     pub lmac_count: u32,
     pub umac_count: u32,
     pub paging_count: u32,
@@ -56,8 +61,13 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
     let dst = unsafe { &mut *out };
     dst.core_release = 0;
     dst.build = 0;
+    dst.phy_config = 0;
+    dst.calib_flow_trigger = 0;
+    dst.calib_event_trigger = 0;
     dst.iml = ptr::null();
     dst.iml_len = 0;
+    dst.embedded_pnvm = ptr::null();
+    dst.embedded_pnvm_len = 0;
     dst.lmac_count = 0;
     dst.umac_count = 0;
     dst.paging_count = 0;
@@ -95,11 +105,23 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
     let res = firmware::visit_ucode(slice, &mut sink);
 
     match res {
-        Ok((core_release, build, iml)) if iml.len() <= u32::MAX as usize => {
-            dst.core_release = core_release;
-            dst.build = build;
-            dst.iml = iml.as_ptr();
-            dst.iml_len = iml.len() as u32;
+        Ok(meta)
+            if meta.iml.len() <= u32::MAX as usize
+                && meta.embedded_pnvm.len() <= u32::MAX as usize =>
+        {
+            dst.core_release = meta.core_release;
+            dst.build = meta.build;
+            dst.phy_config = meta.phy_config;
+            dst.calib_flow_trigger = meta.calib_flow_trigger;
+            dst.calib_event_trigger = meta.calib_event_trigger;
+            dst.iml = meta.iml.as_ptr();
+            dst.iml_len = meta.iml.len() as u32;
+            dst.embedded_pnvm = if meta.embedded_pnvm.is_empty() {
+                ptr::null()
+            } else {
+                meta.embedded_pnvm.as_ptr()
+            };
+            dst.embedded_pnvm_len = meta.embedded_pnvm.len() as u32;
             1
         }
         _ => 0,

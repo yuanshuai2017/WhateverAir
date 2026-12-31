@@ -116,7 +116,14 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
 bool TxQueue::init() {
     if (allocated) return false;
     tfdRing = dma.allocate(capacity * sizeof(TfhTfd), 4096);
-    if (!tfdRing) return false;
+    bcTbl = dma.allocate(bcTblBytes, 4096);
+    if (!tfdRing || !bcTbl) {
+        dma.free(bcTbl);
+        dma.free(tfdRing);
+        return false;
+    }
+    __builtin_memset(tfdRing.cpu, 0, capacity * sizeof(TfhTfd));
+    __builtin_memset(bcTbl.cpu, 0, bcTblBytes);
     for (uint32_t i = 0; i < capacity; ++i) {
         buffers[i] = dma.allocate(4096, 4096);
         if (!buffers[i]) {
@@ -128,7 +135,26 @@ bool TxQueue::init() {
     writePtr = 0;
     pendingCount = 0;
     allocated = true;
+    active = false;
     return true;
+}
+
+void TxQueue::activate(uint32_t fwQueueId, uint32_t initialWritePtr) {
+    if (!allocated || !fwQueueId) return;
+    queueId = fwQueueId;
+    writePtr = initialWritePtr & (capacity - 1u);
+    pendingCount = 0;
+    for (auto &s : slots) s = {};
+    __builtin_memset(bcTbl.cpu, 0, bcTblBytes);
+    active = true;
+}
+
+void TxQueue::deactivate() {
+    active = false;
+    queueId = 0;
+    writePtr = 0;
+    pendingCount = 0;
+    for (auto &s : slots) s = {};
 }
 
 void TxQueue::reset() {
@@ -136,15 +162,18 @@ void TxQueue::reset() {
         dma.free(buffers[i]);
         slots[i] = {};
     }
+    dma.free(bcTbl);
     dma.free(tfdRing);
+    queueId = 0;
     writePtr = 0;
     pendingCount = 0;
     allocated = false;
+    active = false;
 }
 
 Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
                       uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp) {
-    if (!allocated) return Offer::Fault;
+    if (!allocated || !active || !queueId) return Offer::Fault;
     if (!frame || frameLen < 10u || !ticket.owner) return Offer::Drop;
     const uint16_t hdrLen = dot11HeaderLen(frame, frameLen);
     if (!hdrLen || (hdrLen & 1u) != 0u) return Offer::Drop;
@@ -187,6 +216,12 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     tfd.tbs[0].addr = buffers[slot].io;
     __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
 
+    // Verified against Linux pcie/tx-gen2.c (iwl_pcie_gen2_update_byte_tbl):
+    // For AX210+/BZ with num_tbs == 1 (12 bytes <= 64 B -> num_fetch_chunks == 0):
+    // bc_ent = le16(cmd_len & 0x3fff).
+    const uint16_t bcEntry = uint16_t(frameLen & 0x3fffu);
+    __builtin_memcpy(bcTbl.cpu + slot * sizeof(uint16_t), &bcEntry, sizeof(bcEntry));
+
     const uint32_t nextWrite = (slot + 1u) % capacity;
     if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrTx(queueId, nextWrite))) {
         return Offer::Fault;
@@ -199,7 +234,8 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
 }
 
 bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult) {
-    if (!allocated || msg.notification || msg.groupId != cmdGroupLegacy ||
+    // Verified against Linux mld/notif.c:406: handle TX_CMD regardless of SEQ_RX_FRAME notification bit.
+    if (!allocated || !active || msg.groupId != cmdGroupLegacy ||
         msg.cmd != data_cmd::txCmd || !msg.payload || msg.payloadLen < sizeof(TxRespV9)) {
         return false;
     }
@@ -208,7 +244,7 @@ bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outRes
     if (rsp.txQueue != queueId) return false;
 
     const uint16_t seq = rsp.status.sequence;
-    if ((seq & seqRxNotificationBit) != 0 || ((seq >> 8) & 0x1fu) != queueId) return false;
+    if (((seq >> 8) & 0x1fu) != (queueId & 0x1fu)) return false;
     const uint32_t slot = seq & 0xffu;
     if (slot >= capacity || !slots[slot].active) return false;
 

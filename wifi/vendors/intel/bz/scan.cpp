@@ -84,7 +84,7 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
     __builtin_memcpy(preq.buf + 10, sa, 6);
     __builtin_memset(preq.buf + 16, 0xff, 6); // BSSID = broadcast
 
-    if (!cmd.submit(pci, scan_cmd::grpLong, scan_cmd::scanReqUmac, scan_cmd::scanReqUmacVer,
+    if (!cmd.submit(pci, scan_cmd::grpLong, scan_cmd::scanReqUmac, mld_cmd::wireVersion,
                     reinterpret_cast<const uint8_t *>(&req), sizeof(req), outSeq)) {
         return Submission::Fault;
     }
@@ -100,7 +100,7 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
 bool UmacScanner::cancel(uint16_t &outSeq) {
     if (!running || cancelling) return false;
     ScanAbortUmac abortCmd{activeUid, 0};
-    if (!cmd.submit(pci, scan_cmd::grpLong, scan_cmd::scanAbortUmac, scan_cmd::scanAbortUmacVer,
+    if (!cmd.submit(pci, scan_cmd::grpLong, scan_cmd::scanAbortUmac, mld_cmd::wireVersion,
                     reinterpret_cast<const uint8_t *>(&abortCmd), sizeof(abortCmd), outSeq)) {
         return false;
     }

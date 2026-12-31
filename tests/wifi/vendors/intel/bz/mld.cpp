@@ -98,7 +98,6 @@ public:
                 assert(buf != nullptr);
                 CmdHeaderWide wh{};
                 memcpy(&wh, buf, sizeof(wh));
-                assert(wh.groupId != 0);
                 assert(sizeof(wh) + wh.length == tfd.tbs[0].len);
                 RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
                 rec.body.assign(buf + sizeof(wh), buf + sizeof(wh) + wh.length);
@@ -116,21 +115,21 @@ void testChannelEncoding() {
     assert(encodeChannelInfo(wa::ChannelSpec(2, 6, 6, 20), ci));
     assert(ci.band == phy_band::ghz24 && ci.channel == 6 && ci.width == phy_width::mhz20 && ci.ctrlPos == 0);
 
-    // 5 GHz ch 149, 80 MHz centered on 155 (149 is 30 MHz below center -> ctrl_pos = 1).
+    // 5 GHz ch 149, 80 MHz centered on 155 (channel MUST be primary 149 per mld/phy.c:146; ctrl_pos = 1).
     assert(encodeChannelInfo(wa::ChannelSpec(5, 149, 155, 80), ci));
-    assert(ci.band == phy_band::ghz5 && ci.channel == 155 && ci.width == phy_width::mhz80 && ci.ctrlPos == 1);
+    assert(ci.band == phy_band::ghz5 && ci.channel == 149 && ci.width == phy_width::mhz80 && ci.ctrlPos == 1);
 
-    // 5 GHz ch 161, 80 MHz centered on 155 (161 is 30 MHz above center -> ctrl_pos = 0x4 | 1 = 5).
+    // 5 GHz ch 161, 80 MHz centered on 155 (channel MUST be primary 161; ctrl_pos = 0x4 | 1 = 5).
     assert(encodeChannelInfo(wa::ChannelSpec(5, 161, 155, 80), ci));
-    assert(ci.band == phy_band::ghz5 && ci.channel == 155 && ci.width == phy_width::mhz80 && ci.ctrlPos == 5);
+    assert(ci.band == phy_band::ghz5 && ci.channel == 161 && ci.width == phy_width::mhz80 && ci.ctrlPos == 5);
 
-    // 5 GHz ch 36, 40 MHz centered on 38 (36 is 10 MHz below -> ctrl_pos = 0).
+    // 5 GHz ch 36, 40 MHz centered on 38 (channel MUST be primary 36; ctrl_pos = 0).
     assert(encodeChannelInfo(wa::ChannelSpec(5, 36, 38, 40), ci));
-    assert(ci.band == phy_band::ghz5 && ci.channel == 38 && ci.width == phy_width::mhz40 && ci.ctrlPos == 0);
+    assert(ci.band == phy_band::ghz5 && ci.channel == 36 && ci.width == phy_width::mhz40 && ci.ctrlPos == 0);
 
-    // 5 GHz ch 40, 40 MHz centered on 38 (40 is 10 MHz above -> ctrl_pos = 4).
+    // 5 GHz ch 40, 40 MHz centered on 38 (channel MUST be primary 40; ctrl_pos = 4).
     assert(encodeChannelInfo(wa::ChannelSpec(5, 40, 38, 40), ci));
-    assert(ci.band == phy_band::ghz5 && ci.channel == 38 && ci.width == phy_width::mhz40 && ci.ctrlPos == 4);
+    assert(ci.band == phy_band::ghz5 && ci.channel == 40 && ci.width == phy_width::mhz40 && ci.ctrlPos == 4);
 
     // Invalid spec rejected.
     assert(!encodeChannelInfo(wa::ChannelSpec{}, ci));
@@ -154,7 +153,7 @@ void testStationLifecycleAndPersistentMac0() {
     assert(pci.cmds.size() == 1);
     assert(pci.cmds[0].groupId == mld_cmd::grpMacConf &&
            pci.cmds[0].cmd == mld_cmd::macConfig &&
-           pci.cmds[0].version == mld_cmd::macConfigVer);
+           pci.cmds[0].version == mld_cmd::wireVersion);
     MacConfigCmd mc{};
     memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
     assert(mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Add) && mc.macType == mac_type::bssSta);
@@ -171,14 +170,20 @@ void testStationLifecycleAndPersistentMac0() {
     ap.capability = 0x400; // shortSlot
     assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
     assert(mld.hasLink() && !mld.isAssociated());
-    // Expect PHY_CONTEXT(ADD), LINK_CONFIG(ADD), STA_CONFIG(ADD).
+    // Expect PHY_CONTEXT(ADD, grpLegacy=0, lmacId=0), LINK_CONFIG(ADD), STA_CONFIG(ADD), all wire version 0.
     assert(pci.cmds.size() == 3);
-    assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
-           pci.cmds[0].version == mld_cmd::phyContextVer);
+    assert(pci.cmds[0].groupId == mld_cmd::grpLegacy && pci.cmds[0].cmd == mld_cmd::phyContext &&
+           pci.cmds[0].version == mld_cmd::wireVersion);
+    {
+        PhyContextCmd pc0{};
+        memcpy(&pc0, pci.cmds[0].body.data(), sizeof(pc0));
+        assert(pc0.lmacId == 0u && pc0.ci.channel == 149 &&
+               pc0.secondaryCtrlChnlLoc == uint8_t(pc0.ci.ctrlPos ^ 0x4u));
+    }
     assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig &&
-           pci.cmds[1].version == mld_cmd::linkConfigVer);
+           pci.cmds[1].version == mld_cmd::wireVersion);
     assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::staConfig &&
-           pci.cmds[2].version == mld_cmd::staConfigVer);
+           pci.cmds[2].version == mld_cmd::wireVersion);
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
     // 3. Bind after association: widen to HE80 (ch 149 center 155), AID=7, WMM active.
@@ -194,7 +199,9 @@ void testStationLifecycleAndPersistentMac0() {
     assert(pci.cmds.size() == 4);
     PhyContextCmd pc{};
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
-    assert(pc.action == uint32_t(CtxtAction::Modify) && pc.ci.width == phy_width::mhz80 && pc.ci.channel == 155);
+    assert(pc.action == uint32_t(CtxtAction::Modify) && pc.ci.width == phy_width::mhz80 &&
+           pc.ci.channel == 149 && pc.lmacId == 0u &&
+           pc.secondaryCtrlChnlLoc == uint8_t(pc.ci.ctrlPos ^ 0x4u));
     memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
     assert(mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 1 && mc.client.assocId == 7 &&
            mc.wifiGen.heSupport == 1);

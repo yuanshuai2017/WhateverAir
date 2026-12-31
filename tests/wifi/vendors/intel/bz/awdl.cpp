@@ -179,9 +179,12 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(awdl.hasLink() && awdl.usesOwnPhy() && awdl.phyId() == awdl_id::ownPhyId && awdl.channel() == ch149);
     assert(pci.cmds.size() == 2);
     PhyContextCmd pc{};
+    assert(pci.cmds[0].groupId == mld_cmd::grpLegacy && pci.cmds[0].cmd == mld_cmd::phyContext &&
+           pci.cmds[0].version == mld_cmd::wireVersion);
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
     assert(pc.idAndColor == awdl_id::ownPhyId && pc.action == uint32_t(CtxtAction::Add) &&
-           pc.ci.channel == 155 && pc.ci.width == phy_width::mhz80 && pc.ci.band == phy_band::ghz5);
+           pc.ci.channel == 149 && pc.ci.width == phy_width::mhz80 && pc.ci.band == phy_band::ghz5 &&
+           pc.lmacId == 0u && pc.secondaryCtrlChnlLoc == uint8_t(pc.ci.ctrlPos ^ 0x4u));
     LinkConfigCmd lc{};
     memcpy(&lc, pci.cmds[1].body.data(), sizeof(lc));
     assert(lc.action == uint32_t(CtxtAction::Add) && lc.linkId == awdl_id::linkId &&
@@ -209,7 +212,7 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
            memcmp(sc.peerLinkAddress, peerA.bytes, 6) == 0 && sc.mimo == 1);
     TlcConfigCmdV6 tlc{};
     assert(pci.cmds[1].groupId == awdl_cmd::grpDataPath && pci.cmds[1].cmd == awdl_cmd::tlcConfig &&
-           pci.cmds[1].version == awdl_cmd::tlcConfigVer && pci.cmds[1].body.size() == sizeof(TlcConfigCmdV6));
+           pci.cmds[1].version == mld_cmd::wireVersion && pci.cmds[1].body.size() == sizeof(TlcConfigCmdV6));
     memcpy(&tlc, pci.cmds[1].body.data(), sizeof(tlc));
     assert(tlc.staMask == (1u << awdl_id::primaryStaId) && tlc.phyId == awdl_id::ownPhyId &&
            tlc.maxChWidth == tlc_cw::mhz80 && tlc.mode == tlc_mode::he &&
@@ -226,7 +229,7 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(pci.cmds.size() == 1);
     RxBaidCfgCmdV2 baCmd{};
     assert(pci.cmds[0].groupId == awdl_cmd::grpDataPath && pci.cmds[0].cmd == awdl_cmd::rxBaidConfig &&
-           pci.cmds[0].version == awdl_cmd::rxBaidConfigVer);
+           pci.cmds[0].version == mld_cmd::wireVersion);
     memcpy(&baCmd, pci.cmds[0].body.data(), sizeof(baCmd));
     assert(baCmd.action == rx_baid_action::add && baCmd.u.alloc.staIdMask == (1u << awdl_id::primaryStaId) &&
            baCmd.u.alloc.tid == 0 && baCmd.u.alloc.ssn == 12 && baCmd.u.alloc.winSize == 32);

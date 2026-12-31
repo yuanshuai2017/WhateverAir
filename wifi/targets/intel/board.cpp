@@ -46,6 +46,8 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
     }
 
     PnvmChunks pnvm{};
+    pnvm.embeddedBlob = images.embeddedPnvm;
+    pnvm.embeddedBlobLen = images.embeddedPnvmLen;
     pnvm.resolve = &resolveEmbeddedPnvm;
 
     current = new (Placement{memory}) Machine(pci, dma, radio, control, ids, host, auth, &io, useMsix);
@@ -72,12 +74,21 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
         if (err != bz::BootStatus::Ok) {
             where = "boot";
             detail = bootReason(err);
+        } else if (!m.aliveIrqObserved()) {
+            where = "alive-irq";
+            detail = "timeout";
         } else if (!m.bootState().info().alive) {
-            where = "alive";
+            where = "alive-ntfy";
             detail = "timeout";
         } else if (!m.pnvmState().isReady()) {
             where = "pnvm";
             detail = m.pnvmState().status() ? "pnvm-status" : "pnvm-timeout";
+        } else if (!m.initCompleteObserved()) {
+            where = "init-complete";
+            detail = "timeout";
+        } else if (!m.fwConfigSentObserved()) {
+            where = "fw-config";
+            detail = "failed";
         } else {
             where = "mld";
             detail = "mac-open-failed";
@@ -123,15 +134,17 @@ void Board::snapshot(const Machine &m) {
     s.error = uint32_t(b.lastError);
     s.hwRev = b.hwRev;
     s.hwRfId = b.hwRfId;
+    s.aliveIrq = m.aliveIrqObserved() ? 1u : 0u;
     s.alive = b.alive ? 1u : 0u;
     s.pnvmReady = m.pnvmState().isReady() ? 1u : 0u;
     s.pnvmStatus = m.pnvmState().status();
+    s.initComplete = m.initCompleteObserved() ? 1u : 0u;
     s.ready = m.isReady() ? 1u : 0u;
     s.faulted = m.isFaulted() ? 1u : 0u;
     s.irqActive = m.isIrqActive() ? 1u : 0u;
     s.irqEdges = m.irqEdges();
     s.cmdPending = m.cmdState().pending();
-    s.txPending = m.txState().pending();
+    s.txPending = m.totalTxPending();
     s.rxReadIdx = m.rxState().readIndex();
     s.associated = m.mldState().isAssociated() ? 1u : 0u;
     s.scanning = m.scanState().isRunning() ? 1u : 0u;
@@ -140,6 +153,8 @@ void Board::snapshot(const Machine &m) {
 #else
     s.awdlActive = 0u;
 #endif
+    s.csrInt = m.lastCsrIntValue();
+    s.gpCntrl = m.lastGpCntrlValue();
 }
 
 } // namespace wa::intel::be200

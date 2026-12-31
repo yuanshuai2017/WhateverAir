@@ -29,6 +29,8 @@ struct PnvmChunks {
     uint32_t len0 = 0;
     const uint8_t *chunk1 = nullptr;
     uint32_t len1 = 0;
+    const uint8_t *embeddedBlob = nullptr;
+    uint32_t embeddedBlobLen = 0;
     bool (*resolve)(const uint32_t (&skuId)[3], uint16_t macType, uint16_t rfId,
                     PnvmChunks &out) = nullptr;
 };
@@ -51,15 +53,18 @@ class Machine final : private RadioBackend
 
     bz::CommandRing cmdRing;
     bz::RxRing rxRing;
-    bz::TxQueue txQueue;
+    bz::TxQueue txQueue;      // Station STA 0, TID 15 (Mgmt / EAPOL / non-QoS)
+    bz::TxQueue dataTxQueue;  // Station STA 0, TID 0 (QoS Data)
     bz::Boot boot;
     bz::PnvmLoader pnvm;
     bz::MldController mld;
     bz::UmacScanner scanner;
     bz::Gp2RxClock rxClock{};
 #ifdef WA_AWDL
-    bz::TxQueue directTxQueue;
+    bz::TxQueue directAuxQueue; // AWDL AUX STA 11, TID 15 (announcements / MI / multicast)
+    bz::TxQueue directTxQueue;  // AWDL peer STA 10, TID 0 (unicast TLC data)
     bz::AwdlController awdl;
+    bool auxStaInstalled = false;
     VisitRequest directVisit{};
     uint64_t stopUs = 0;
     ChannelSpec visitTuned{};
@@ -70,12 +75,39 @@ class Machine final : private RadioBackend
     PnvmChunks pnvmChunks{};
     ChannelSpec scanHome{};
     uint64_t polledUs = 0;
+    uint32_t phyConfig = 0x00330018u;
+    uint32_t calibFlowTrigger = 0x3d353fffu;
+    uint32_t calibEventTrigger = 0x382252afu;
+    uint32_t lastCsrInt = 0;
+    uint32_t lastGpCntrl = 0;
+    uint16_t macOpenSeq = 0;
+    bool rxRestocked = false;
+    bool aliveIrqSeen = false;
+    bool initCompleteSeen = false;
+    bool fwConfigSent = false;
+    bool macOpenPending = false;
     bool ready = false;
     bool faulted = false;
+    bool syncCmdWaiting = false;
+    bool syncCmdDone = false;
+    uint16_t syncCmdSeq = 0;
+    uint32_t syncRspLen = 0;
+    uint8_t syncRspBuf[64]{};
     uint8_t rxPlainBuf[bz::RxRing::rxBufferBytes]{};
 
     static void rxEntry(void *ctx, const bz::RxMessage &msg);
     void handleRx(const bz::RxMessage &msg);
+    bool sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t reqLen,
+                     void *rspOut, uint32_t rspCap, uint32_t &rspLenOut,
+                     unsigned timeoutMs = 200);
+    bool allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
+    bool freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
+    bool sendRuntimeFwConfig();
+#ifdef WA_AWDL
+    bool leaveAwdlChannel();
+    bool installAuxSta(const MacAddress &local);
+    bool removeAuxSta();
+#endif
 
     // RadioBackend / StationRadio overrides.
     bool prepare(Flow flow, const Profile &ap, ChannelSpec target) override;
@@ -85,9 +117,10 @@ class Machine final : private RadioBackend
     Offer send(Ticket t, uint64_t now, ChannelSpec ch, const uint8_t *bytes, unsigned n) override;
     bool empty() const override {
 #ifdef WA_AWDL
-        return txQueue.empty() && directTxQueue.empty();
+        return txQueue.empty() && dataTxQueue.empty() &&
+               directAuxQueue.empty() && directTxQueue.empty();
 #else
-        return txQueue.empty();
+        return txQueue.empty() && dataTxQueue.empty();
 #endif
     }
     bool clear() override;
@@ -95,7 +128,7 @@ class Machine final : private RadioBackend
     bool subscribe(Signal signal) override;
     uint64_t nextPollUs() const override {
 #ifdef WA_AWDL
-        if (directVisit.id && !visitRestored && directTxQueue.empty() &&
+        if (directVisit.id && !visitRestored && directAuxQueue.empty() && directTxQueue.empty() &&
             (!visitTuned.primary || visitReturning)) {
             return 0;
         }
@@ -148,13 +181,15 @@ public:
           watch(host.clock),
           cmdRing(allocator, 0),
           rxRing(allocator, 0),
-          txQueue(allocator, 1),
+          txQueue(allocator),
+          dataTxQueue(allocator),
           boot(device, allocator),
           pnvm(allocator),
           mld(device, cmdRing),
           scanner(device, cmdRing),
 #ifdef WA_AWDL
-          directTxQueue(allocator, bz::awdl_id::txQueueId),
+          directAuxQueue(allocator),
+          directTxQueue(allocator),
           awdl(device, cmdRing),
 #endif
           session(*this, core, counters, radio, host, auth
@@ -176,8 +211,21 @@ public:
     bool isReady() const { return ready && !faulted; }
     bool isFaulted() const { return faulted; }
     bool isIrqActive() const { return irqActive; }
+    bool aliveIrqObserved() const { return aliveIrqSeen; }
+    bool initCompleteObserved() const { return initCompleteSeen; }
+    bool fwConfigSentObserved() const { return fwConfigSent; }
+    uint32_t lastCsrIntValue() const { return lastCsrInt; }
+    uint32_t lastGpCntrlValue() const { return lastGpCntrl; }
     uint32_t irqEdges() const { return io ? (io->interrupts() - irqBase) : 0u; }
     uint64_t txQueueDma() const { return txQueue.dmaAddr(); }
+    uint32_t totalTxPending() const {
+#ifdef WA_AWDL
+        return txQueue.pending() + dataTxQueue.pending() +
+               directAuxQueue.pending() + directTxQueue.pending();
+#else
+        return txQueue.pending() + dataTxQueue.pending();
+#endif
+    }
     const bz::Boot &bootState() const { return boot; }
     const bz::PnvmLoader &pnvmState() const { return pnvm; }
     const bz::MldController &mldState() const { return mld; }

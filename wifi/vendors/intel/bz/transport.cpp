@@ -18,29 +18,20 @@ bool parseRxPacket(const uint8_t *buf, uint32_t maxBytes, RxMessage &out) {
 
     RxPacketHeader pkt{};
     __builtin_memcpy(&pkt, buf, sizeof(pkt));
+    if (pkt.lenAndFlags == rxFrameInvalid) return false;
     const uint32_t frameLen = pkt.lenAndFlags & rxFrameSizeMask;
     if (frameLen < sizeof(CmdHeader) || frameLen + 4u > maxBytes) return false;
 
+    // Verified against Linux pcie/rx.c:1508-1545 (iwl_pcie_rx_handle_rb):
+    // On AX210+/BZ, every RX packet (legacy or wide group) uses the 4-byte iwl_cmd_header.
     out.cmd = pkt.hdr.cmd;
     out.groupId = pkt.hdr.groupId;
     out.sequence = pkt.hdr.sequence;
     out.notification = (pkt.hdr.sequence & seqRxNotificationBit) != 0;
     out.wide = (pkt.hdr.groupId != cmdGroupLegacy);
-
-    if (out.wide) {
-        if (frameLen < sizeof(CmdHeaderWide)) return false;
-        CmdHeaderWide wh{};
-        __builtin_memcpy(&wh, buf + 4u, sizeof(wh));
-        const uint32_t available = frameLen - sizeof(CmdHeaderWide);
-        if (wh.length > available) return false;
-        out.version = wh.version;
-        out.payload = buf + 4u + sizeof(CmdHeaderWide);
-        out.payloadLen = wh.length;
-    } else {
-        out.version = 0;
-        out.payload = buf + 4u + sizeof(CmdHeader);
-        out.payloadLen = frameLen - sizeof(CmdHeader);
-    }
+    out.version = 0;
+    out.payload = buf + 4u + sizeof(CmdHeader);
+    out.payloadLen = frameLen - sizeof(CmdHeader);
     return true;
 }
 
@@ -135,24 +126,19 @@ bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version
     }
     const uint32_t slot = writePtr;
     const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
-    const bool wide = (groupId != cmdGroupLegacy);
-    const uint32_t hdrLen = wide ? sizeof(CmdHeaderWide) : sizeof(CmdHeader);
-    const uint32_t totalLen = hdrLen + payloadLen;
 
+    // Verified against Linux pcie/tx-gen2.c:1165,1223-1231:
+    // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide (even when groupId == 0).
     uint8_t *buf = payloads[slot].cpu;
-    if (wide) {
-        CmdHeaderWide wh{};
-        wh.cmd = cmd;
-        wh.groupId = groupId;
-        wh.sequence = seq;
-        wh.length = payloadLen;
-        wh.version = version;
-        __builtin_memcpy(buf, &wh, sizeof(wh));
-    } else {
-        CmdHeader sh{cmd, groupId, seq};
-        __builtin_memcpy(buf, &sh, sizeof(sh));
-    }
-    if (payloadLen > 0) __builtin_memcpy(buf + hdrLen, payload, payloadLen);
+    CmdHeaderWide wh{};
+    wh.cmd = cmd;
+    wh.groupId = groupId;
+    wh.sequence = seq;
+    wh.length = payloadLen;
+    wh.version = version;
+    __builtin_memcpy(buf, &wh, sizeof(wh));
+    if (payloadLen > 0) __builtin_memcpy(buf + sizeof(wh), payload, payloadLen);
+    const uint32_t totalLen = uint32_t(sizeof(wh)) + payloadLen;
 
     TfhTfd tfd{};
     tfd.numTbs = 1;

@@ -21,6 +21,17 @@ def summary(loaded, tree, patcher_tree=()):
             "FirmwareLoaded": root.get("FirmwareLoaded"),
             "bluetoothd_interfaces": [],
         }
+        persisted = {
+            k: root[k]
+            for k in (
+                "WBTStage", "WBTLastCommand", "WBTChipID", "WBTChipRevision",
+                "WBTBlocks", "WBTResets", "WBTVariant", "WBTImgType",
+                "WBTSbeType", "WBTIntrMaxPkt", "WBTBulkInMaxPkt",
+            )
+            if k in root
+        }
+        if persisted:
+            dev["device_diagnostics"] = persisted
         for node in walk(root):
             kind = node.get("IOObjectClass", node.get("IORegistryEntryName"))
             if kind == "WhateverBTIntel":
@@ -28,7 +39,9 @@ def summary(loaded, tree, patcher_tree=()):
                     k: node[k]
                     for k in (
                         "ChipID", "ChipRevision", "FirmwareVersion", "ResetCount", "RetryCount",
-                        "SkippedSections", "DownloadedBlocks", "LastCommand", "Stage", "FirmwareLoaded",
+                        "SkippedSections", "DownloadedBlocks", "LastCommand", "Stage",
+                        "Variant", "ImgType", "SbeType", "IntrMaxPkt", "BulkInMaxPkt",
+                        "FirmwareLoaded",
                     )
                     if k in node
                 }

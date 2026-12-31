@@ -39,8 +39,8 @@ PLAN = json.loads((ROOT / "upstream/vendors/intel/be200.json").read_text())
 UCODE_FILE = "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c110.ucode"
 PNVM_FILE = "intel/iwlwifi/iwlwifi-gl-c0-fm-c0.pnvm"
 BE200_FIELDS = (
-    "version error hwRev hwRfId alive pnvmReady pnvmStatus ready faulted "
-    "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive generation"
+    "version error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
+    "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive csrInt gpCntrl generation"
 ).split()
 
 
