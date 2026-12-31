@@ -58,16 +58,26 @@ class PublicInputs(unittest.TestCase):
             load.assert_called_once()
 
     def test_vendor_inputs(self):
-        keys = set(upstream.sources("mediatek"))
-        self.assertIn("mediatek/wifi", keys)
-        self.assertIn("mediatek/bt", keys)
-        self.assertIn("mediatek/linux", keys)
+        mtk = set(upstream.sources("mediatek"))
+        intel = set(upstream.sources("intel"))
+        self.assertIn("mediatek/wifi", mtk)
+        self.assertIn("mediatek/bt", mtk)
+        self.assertIn("mediatek/linux", mtk)
+        self.assertNotIn("intel/wifi", mtk)
+        self.assertIn("intel/wifi", intel)
+        self.assertIn("intel/bt", intel)
+        self.assertIn("intel/linux", intel)
+        self.assertNotIn("mediatek/wifi", intel)
         self.assertEqual(set(upstream.SOURCES["linux"]["files"]),
                          {"include/net/cfg80211.h", "include/net/mac80211.h"})
         self.assertFalse(upstream.SOURCES["linux"]["files"].keys() &
                          upstream.SOURCES["mediatek/linux"]["files"].keys())
+        self.assertFalse(upstream.SOURCES["linux"]["files"].keys() &
+                         upstream.SOURCES["intel/linux"]["files"].keys())
         self.assertEqual(upstream.revision("linux"), upstream.revision("mediatek/linux"))
-        self.assertEqual(keys, set(upstream.sources("all")))
-        self.assertEqual(keys, set(upstream.SOURCES))
+        self.assertEqual(len(upstream.revision("intel/linux")), 40)
+        self.assertEqual(mtk | intel, set(upstream.sources("all")))
+        self.assertEqual(mtk | intel, set(upstream.SOURCES))
         with patch.dict(upstream.SOURCES, {"other/wifi": self.index}):
             self.assertNotIn("other/wifi", upstream.sources("mediatek"))
+            self.assertNotIn("other/wifi", upstream.sources("intel"))

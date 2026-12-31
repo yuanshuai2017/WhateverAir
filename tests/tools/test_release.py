@@ -1,25 +1,40 @@
 import unittest
+from tools.vendors.intel import bt as intel_bt, wifi as intel_wifi
 from tools.vendors.mediatek import bt, wifi
 
 
 class Release(unittest.TestCase):
     def test_version(self):
-        for info, src in ((wifi.info(), 'wifi/targets/mediatek/module.c'), (bt.plist(), 'bt/vendors/mediatek/module.c')):
+        for info, src in (
+            (wifi.info(), 'wifi/targets/mediatek/module.c'),
+            (bt.plist(), 'bt/vendors/mediatek/module.c'),
+            (intel_wifi.info(), 'wifi/targets/intel/module.c'),
+            (intel_bt.plist(), 'bt/vendors/intel/module.c'),
+        ):
             self.assertEqual(info['CFBundleVersion'], "1.0.0")
             self.assertEqual(info['CFBundleShortVersionString'], "1.0.0")
             self.assertIn('KMOD_EXPLICIT_DECL(' + info['CFBundleIdentifier'] + ', "1.0.0",',
                           (bt.ROOT / src).read_text())
 
     def test_kpi(self):
-        for name, bundle in [('whateverair', wifi.info()), ('whateverbt', bt.plist())]:
-            self.assertEqual(bundle['CFBundleIdentifier'], f'org.{name}.mediatek')
-            for lib, version in bundle['OSBundleLibraries'].items():
-                if lib.startswith('com.apple.kpi.'):
-                    self.assertEqual(version, '25.0.0')
+        for vendor, w, b in (('mediatek', wifi.info(), bt.plist()),
+                             ('intel', intel_wifi.info(), intel_bt.plist())):
+            for name, bundle in [('whateverair', w), ('whateverbt', b)]:
+                self.assertEqual(bundle['CFBundleIdentifier'], f'org.{name}.{vendor}')
+                for lib, version in bundle['OSBundleLibraries'].items():
+                    if lib.startswith('com.apple.kpi.'):
+                        self.assertEqual(version, '25.0.0')
 
     def test_pci(self):
         pci = wifi.info()['IOKitPersonalities']['MT7922 PCIe']
         self.assertEqual(pci['IOPCIPrimaryMatch'].split(), ['0x792214c3', '0x061614c3', '0x79220b48'])
+        intel_pci = intel_wifi.info()['IOKitPersonalities']['BE200 PCIe']
+        self.assertEqual(intel_pci['IOPCIPrimaryMatch'].split(), ['0x272b8086'])
+
+    def test_intel_usb(self):
+        loaders = [v for v in intel_bt.plist()['IOKitPersonalities'].values()
+                   if v['IOClass'] == 'WhateverBTIntel']
+        self.assertEqual([(v['idVendor'], v['idProduct']) for v in loaders], [(0x8087, 0x0036)])
 
     def test_boot_switch(self):
         from tools.core import common

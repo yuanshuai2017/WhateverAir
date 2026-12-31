@@ -189,41 +189,41 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings) {
         return fail(BootStatus::DmaAllocFailed);
     }
 
-    PrphScratch scratch{};
-    scratch.ctrlCfg.version.macId = uint16_t(state.hwRev);
-    scratch.ctrlCfg.version.version = 0;
-    scratch.ctrlCfg.version.sizeDws = uint16_t(sizeof(PrphScratch) / 4u);
-    scratch.ctrlCfg.control.controlFlags =
+    __builtin_memset(prphScratch.cpu, 0, sizeof(PrphScratch));
+    PrphScratchCtrlCfg ctrlCfg{};
+    ctrlCfg.version.macId = uint16_t(state.hwRev);
+    ctrlCfg.version.version = 0;
+    ctrlCfg.version.sizeDws = uint16_t(sizeof(PrphScratch) / 4u);
+    ctrlCfg.control.controlFlags =
         scratch_flags::rbSize4k | scratch_flags::mtrMode | scratch_flags::mtrFormat256b;
-    scratch.ctrlCfg.rbdCfg.freeRbdAddr = rings.freeRbdDma;
-
-    uint64_t umacAddrs[maxDramEntry]{};
-    uint64_t lmacAddrs[maxDramEntry]{};
-    uint64_t pagingAddrs[maxDramEntry]{};
+    ctrlCfg.rbdCfg.freeRbdAddr = rings.freeRbdDma;
+    __builtin_memcpy(prphScratch.cpu + offsetof(PrphScratch, ctrlCfg), &ctrlCfg, sizeof(ctrlCfg));
 
     auto stageGroup = [&](const FirmwareChunk *src, unsigned count,
                           DmaBlock (&blocks)[maxDramEntry], unsigned &allocated,
-                          uint64_t (&table)[maxDramEntry]) -> bool {
+                          size_t tableOffset) -> bool {
         for (unsigned i = 0; i < count; ++i) {
             DmaBlock blk = dma.allocate(src[i].len, 4096);
             if (!blk) return false;
             __builtin_memcpy(blk.cpu, src[i].data, src[i].len);
             blocks[allocated++] = blk;
-            table[i] = blk.io;
+            const uint64_t ioAddr = blk.io;
+            __builtin_memcpy(prphScratch.cpu + tableOffset + i * sizeof(uint64_t),
+                             &ioAddr, sizeof(ioAddr));
         }
         return true;
     };
 
-    if (!stageGroup(images.umac, images.umacCount, umacBlocks, umacAllocated, umacAddrs) ||
-        !stageGroup(images.lmac, images.lmacCount, lmacBlocks, lmacAllocated, lmacAddrs) ||
-        !stageGroup(images.paging, images.pagingCount, pagingBlocks, pagingAllocated, pagingAddrs)) {
+    constexpr size_t dramBase = offsetof(PrphScratch, dram) + offsetof(ContextInfoDramFseq, common);
+    if (!stageGroup(images.umac, images.umacCount, umacBlocks, umacAllocated,
+                    dramBase + offsetof(ContextInfoDramNonFseq, umacImg)) ||
+        !stageGroup(images.lmac, images.lmacCount, lmacBlocks, lmacAllocated,
+                    dramBase + offsetof(ContextInfoDramNonFseq, lmacImg)) ||
+        !stageGroup(images.paging, images.pagingCount, pagingBlocks, pagingAllocated,
+                    dramBase + offsetof(ContextInfoDramNonFseq, virtualImg))) {
         return fail(BootStatus::DmaAllocFailed);
     }
-    __builtin_memcpy(scratch.dram.common.umacImg, umacAddrs, sizeof(umacAddrs));
-    __builtin_memcpy(scratch.dram.common.lmacImg, lmacAddrs, sizeof(lmacAddrs));
-    __builtin_memcpy(scratch.dram.common.virtualImg, pagingAddrs, sizeof(pagingAddrs));
 
-    __builtin_memcpy(prphScratch.cpu, &scratch, sizeof(scratch));
     __builtin_memcpy(imlBlock.cpu, images.iml, images.imlLen);
 
     ContextInfoV2 ci{};

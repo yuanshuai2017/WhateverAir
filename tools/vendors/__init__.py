@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-NAMES = {"mediatek": "MediaTek"}
+NAMES = {"mediatek": "MediaTek", "intel": "Intel"}
 DEFAULT = "mediatek"
 
 

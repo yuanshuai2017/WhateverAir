@@ -15,7 +15,8 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
         return Submission::Refused;
     }
 
-    ScanReqUmacV18 req{};
+    __builtin_memset(&reqBuf, 0, sizeof(reqBuf));
+    auto &req = reqBuf;
     const uint32_t uid = nextUid ? nextUid : 1u;
     req.uid = uid;
     req.oocPriority = 2u;

@@ -157,6 +157,7 @@ static_assert(sizeof(ScanCompleteUmac) == 16);
 class UmacScanner {
     Pci &pci;
     CommandRing &cmd;
+    ScanReqUmacV18 reqBuf{};
     uint64_t activeOwner = 0;
     uint32_t activeUid = 0;
     uint32_t nextUid = 1;

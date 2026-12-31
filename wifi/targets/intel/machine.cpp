@@ -52,9 +52,18 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     rings.rbStatusDma = rxRing.rbStatusDma();
     rings.rxRingEntries = rxRing.size();
 
+    if (io) {
+        io->master(true);
+        masterEnabled = true;
+    }
+
     if (boot.start(images, rings) != bz::BootStatus::Ok || !rxRing.restockAll(pci) ||
         !card.identify(description(owners, directOwners))) {
         boot.stop();
+        if (io && masterEnabled) {
+            io->master(false);
+            masterEnabled = false;
+        }
 #ifdef WA_AWDL
         directTxQueue.reset();
 #endif
@@ -69,13 +78,72 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     return true;
 }
 
+bool Machine::waitBootReady(unsigned timeoutMs) {
+    for (unsigned ms = 0; ms < timeoutMs; ++ms) {
+        if (!poll(0)) return false;
+        if (ready) return true;
+        pci.sleepMs(1);
+    }
+    return ready && !faulted;
+}
+
+bool Machine::updateRegion(const Region &next) {
+    if (!ready || faulted || scanner.isRunning() || !next.count) return false;
+    return true;
+}
+
+bool Machine::subscribe(Signal signal) {
+    if (!io || irqActive || !ready || faulted) return false;
+    const int idx = pci.messageInterrupt();
+    if (idx < 0 || !io->bind(idx)) return false;
+    irqBase = irqObserved = io->interrupts();
+    if (!io->interruptGate().open(signal)) {
+        io->unbind();
+        return false;
+    }
+    bool ok = false;
+    if (useMsix) {
+        ok = bz::writeUmacPrph(pci, bz::csr::uregChick, bz::csr::uregChickMsixEnable) &&
+             pci.write32(bz::csr::msixRxIvarAdReg, 0x00000080u);
+        for (uint32_t off = 0; ok && off < 32u; off += 4u) {
+            ok = pci.write32(bz::csr::msixIvarAdReg + off, bz::csr::msixNonAutoClearWord);
+        }
+        ok = ok &&
+             pci.write32(bz::csr::msixFhIntMaskAd, ~bz::csr::msixFhInitMask) &&
+             pci.write32(bz::csr::msixHwIntMaskAd, ~bz::csr::msixHwInitMask);
+    } else {
+        ok = bz::writeUmacPrph(pci, bz::csr::uregChick, bz::csr::uregChickMsiEnable) &&
+             pci.write32(bz::csr::intMask, bz::csr::intInitMask);
+    }
+    if (!ok) {
+        io->interruptGate().close();
+        while (!io->interruptGate().quiet()) io->delayUs(1);
+        io->unbind();
+        return false;
+    }
+    irqActive = true;
+    return true;
+}
+
 void Machine::handleRx(const bz::RxMessage &msg) {
     if (faulted) return;
 
     if (msg.notification && msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::cmdAliveNtfy) {
-        if (boot.completeAlive(msg.payload, msg.payloadLen) != bz::BootStatus::Ok ||
-            !pnvm.stageAndKick(pci, boot, pnvmChunks.chunk0, pnvmChunks.len0,
-                               pnvmChunks.chunk1, pnvmChunks.len1)) {
+        if (boot.completeAlive(msg.payload, msg.payloadLen) != bz::BootStatus::Ok) {
+            faulted = true;
+            return;
+        }
+        PnvmChunks selected = pnvmChunks;
+        if (!selected.chunk0 && selected.resolve) {
+            const uint16_t macType = bz::csr::hwRevType(boot.info().hwRev);
+            const uint16_t rfId = bz::csr::hwRfidType(boot.info().hwRfId);
+            if (!selected.resolve(boot.info().aliveInfo.skuId, macType, rfId, selected)) {
+                faulted = true;
+                return;
+            }
+        }
+        if (!pnvm.stageAndKick(pci, boot, selected.chunk0, selected.len0,
+                               selected.chunk1, selected.len1)) {
             faulted = true;
         }
         return;
@@ -239,6 +307,26 @@ bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) 
 bool Machine::poll(uint64_t now) {
     polledUs = now;
     if (faulted) return false;
+    if (irqActive && io) {
+        irqObserved = io->interrupts();
+        if (useMsix) {
+            uint32_t fh = 0, hw = 0;
+            if (!pci.read32(bz::csr::msixFhIntCausesAd, fh) ||
+                !pci.read32(bz::csr::msixHwIntCausesAd, hw)) {
+                faulted = true;
+                return false;
+            }
+            if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
+            if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
+        } else {
+            uint32_t bits = 0;
+            if (!pci.read32(bz::csr::intStatus, bits)) {
+                faulted = true;
+                return false;
+            }
+            if (bits) pci.write32(bz::csr::intStatus, bits);
+        }
+    }
     const int delivered = rxRing.poll(pci, &Machine::rxEntry, this);
     if (delivered < 0) {
         faulted = true;
@@ -437,6 +525,20 @@ Offer Machine::transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
 
 bool Machine::shutdown(Cause reason) {
     const bool stopping = session.stop(reason);
+    bool irqStopped = true;
+    if (irqActive && io) {
+        auto &gate = io->interruptGate();
+        gate.close();
+        if (useMsix) {
+            pci.write32(bz::csr::msixFhIntMaskAd, 0xffffffffu);
+            pci.write32(bz::csr::msixHwIntMaskAd, 0xffffffffu);
+        } else {
+            pci.write32(bz::csr::intMask, 0);
+        }
+        while (!gate.quiet()) io->delayUs(1);
+        irqStopped = io->unbind();
+        irqActive = false;
+    }
     scanner.reset();
 #ifdef WA_AWDL
     const bool awdlClosed = (!ready || faulted) ? true : awdl.close();
@@ -446,11 +548,17 @@ bool Machine::shutdown(Cause reason) {
     const bool closed = (!ready || faulted) ? true : mld.closeStationMac();
     pnvm.reset();
     const bool stopped = boot.stop();
+    bool dmaDrained = true;
+    if (io && masterEnabled) {
+        io->master(false);
+        masterEnabled = false;
+        dmaDrained = io->drained();
+    }
 #ifdef WA_AWDL
     directTxQueue.reset();
     directVisit = {};
-    visitTuned = {};
     stopUs = 0;
+    visitTuned = {};
     visitReturning = false;
     visitRestored = false;
 #endif
@@ -459,7 +567,8 @@ bool Machine::shutdown(Cause reason) {
     cmdRing.reset();
     ready = false;
     scanHome = {};
-    return stopping && awdlClosed && closed && stopped && session.quiet();
+    return stopping && irqStopped && awdlClosed && closed && stopped && dmaDrained &&
+           session.quiet();
 }
 
 } // namespace wa::intel::be200

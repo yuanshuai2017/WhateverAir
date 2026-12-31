@@ -2,6 +2,7 @@
 
 #include "bridge/coordinator.hpp"
 #include "description.hpp"
+#include "platform/transfer.hpp"
 #include "vendors/intel/bz/boot.hpp"
 #include "vendors/intel/bz/datapath.hpp"
 #include "vendors/intel/bz/mld.hpp"
@@ -13,11 +14,23 @@
 
 namespace wa::intel::be200 {
 
+inline constexpr ScanSchedule stationScans() {
+    ScanSchedule scans{};
+#ifdef WA_SCAN_SLICES
+    scans.initialHomeUs = 200000;
+    scans.sliceUs = 400000;
+    scans.minHomeUs = 30000;
+#endif
+    return scans;
+}
+
 struct PnvmChunks {
     const uint8_t *chunk0 = nullptr;
     uint32_t len0 = 0;
     const uint8_t *chunk1 = nullptr;
     uint32_t len1 = 0;
+    bool (*resolve)(const uint32_t (&skuId)[3], uint16_t macType, uint16_t rfId,
+                    PnvmChunks &out) = nullptr;
 };
 
 // Connects Intel BE200 c110 hardware components to WhateverAir's shared Coordinator/Client state machines.
@@ -27,6 +40,12 @@ class Machine final : private RadioBackend
 #endif
 {
     Pci &pci;
+    Transfer *io = nullptr;
+    bool useMsix = false;
+    bool irqActive = false;
+    bool masterEnabled = false;
+    uint32_t irqBase = 0;
+    uint32_t irqObserved = 0;
     RadioState &card;
     const DeviceClock &watch;
 
@@ -73,6 +92,7 @@ class Machine final : private RadioBackend
     }
     bool clear() override;
     bool changeAddress(const MacAddress &previous, const MacAddress &next) override;
+    bool subscribe(Signal signal) override;
     uint64_t nextPollUs() const override {
 #ifdef WA_AWDL
         if (directVisit.id && !visitRestored && directTxQueue.empty() &&
@@ -80,7 +100,7 @@ class Machine final : private RadioBackend
             return 0;
         }
 #endif
-        return UINT64_MAX;
+        return irqActive ? UINT64_MAX : 4000u;
     }
     bool poll(uint64_t now) override;
     bool progress(uint64_t now) override;
@@ -119,8 +139,11 @@ public:
     Coordinator session;
 
     Machine(Pci &device, bz::DmaAllocator &allocator, RadioState &radio, Control &core,
-            Counters &counters, Host &host, Authenticator &auth)
+            Counters &counters, Host &host, Authenticator &auth,
+            Transfer *transfer = nullptr, bool msix = false)
         : pci(device),
+          io(transfer),
+          useMsix(msix),
           card(radio),
           watch(host.clock),
           cmdRing(allocator, 0),
@@ -145,15 +168,23 @@ public:
 
     bool start(const bz::BootImages &images, const PnvmChunks &pnvmData, uint32_t rxEntries = 64,
                BlockAckPolicy owners = {}, BlockAckPolicy directOwners = {});
+    bool waitBootReady(unsigned timeoutMs = 2000);
+    bool updateRegion(const Region &next);
+    unsigned stationDepth(Ac) const { return bz::TxQueue::capacity; }
     bool shutdown(Cause reason);
 
     bool isReady() const { return ready && !faulted; }
     bool isFaulted() const { return faulted; }
+    bool isIrqActive() const { return irqActive; }
+    uint32_t irqEdges() const { return io ? (io->interrupts() - irqBase) : 0u; }
     uint64_t txQueueDma() const { return txQueue.dmaAddr(); }
     const bz::Boot &bootState() const { return boot; }
     const bz::PnvmLoader &pnvmState() const { return pnvm; }
     const bz::MldController &mldState() const { return mld; }
     const bz::UmacScanner &scanState() const { return scanner; }
+    const bz::CommandRing &cmdState() const { return cmdRing; }
+    const bz::RxRing &rxState() const { return rxRing; }
+    const bz::TxQueue &txState() const { return txQueue; }
 #ifdef WA_AWDL
     uint64_t directTxQueueDma() const { return directTxQueue.dmaAddr(); }
     const bz::AwdlController &awdlState() const { return awdl; }

@@ -107,8 +107,8 @@ def build_one(work, target, config, source, vendor):
                     awdl_timing=debug, wcl_probe=debug, home_echo=debug)
         wifi.notice(notices, headers, info)
         hostap_notice(notices, info, crypto, hashes)
-        sections.append(("MediaTek Wi-Fi Firmware & Linux mt76 Headers",
-                         (notices / "MediaTek-WiFi-NOTICE.txt").read_text(encoding="utf-8")))
+        sections.append((wifi.NOTICE_TITLE,
+                         (notices / wifi.NOTICE_FILE).read_text(encoding="utf-8")))
         sections.append(("hostap Cryptographic Primitives",
                          (notices / "hostap-NOTICE.txt").read_text(encoding="utf-8")))
         sections.append(("wireless-regdb Regulatory Database",
@@ -124,19 +124,23 @@ def build_one(work, target, config, source, vendor):
         bundle, info, license_text = bt.build(folder, debug, local)
         report["bt"] = info
         bt.notice(notices, license_text)
-        sections.append(("MediaTek Bluetooth Firmware (linux-firmware)",
-                         (notices / "MediaTek-BT-NOTICE.txt").read_text(encoding="utf-8")))
+        sections.append((bt.NOTICE_TITLE,
+                         (notices / bt.NOTICE_FILE).read_text(encoding="utf-8")))
         bundle.rename(dest / kext_name(bt.NAME, debug))
     shutil.copyfile(ROOT / "LICENSE", dest / "LICENSE")
     if sections:
         (dest / "THIRD-PARTY-NOTICES.txt").write_text(combine_notices(sections), encoding="utf-8")
     if target == "all" and debug:
+        lilu_en = (",\nand always keep Lilu.kext before WhateverBT in OpenCore Kernel -> Add.\n\n"
+                   if "as.vit9696.Lilu" in bt.LIBS else ".\n\n")
+        lilu_zh = ("，并保持 Lilu.kext 排在 WhateverBT 之前。\n"
+                   if "as.vit9696.Lilu" in bt.LIBS else "。\n")
         (dest / "DEBUG-SWAP-NOTE.txt").write_text(
             "Use RELEASE for daily use. For troubleshooting, rename both -DEBUG.kext bundles back to\n"
-            "the standard .kext names to replace your RELEASE copies. Never load both versions together,\n"
-            "and always keep Lilu.kext before WhateverBT in OpenCore Kernel -> Add.\n\n"
+            "the standard .kext names to replace your RELEASE copies. Never load both versions together"
+            + lilu_en +
             "日常请用 RELEASE。排障时请把两个 -DEBUG.kext 改回正式版 .kext 名称替换日常版。\n"
-            "切勿同时启用两版，并保持 Lilu.kext 排在 WhateverBT 之前。\n",
+            "切勿同时启用两版" + lilu_zh,
             encoding="utf-8",
         )
     (dest / "report.json").write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n")

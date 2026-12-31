@@ -82,6 +82,9 @@ public:
     uint64_t mapBar0() override { return 0x4000; }
     void unmap() override {}
     void sleepMs(unsigned) override {}
+#ifdef WA_EVENT_PROBE
+    uint64_t uptimeUs() const override { return 0; }
+#endif
     int messageInterrupt() override { return 0; }
     bool checkDma32() override { return true; }
     bool read32(uint32_t, uint32_t &v) override { v = 0; return true; }

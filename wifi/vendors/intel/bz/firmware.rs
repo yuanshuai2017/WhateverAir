@@ -532,3 +532,191 @@ impl<'a> PnvmImage<'a> {
         total
     }
 }
+
+pub trait SectionSink<'a> {
+    fn push(&mut self, kind: u8, sec: Section<'a>) -> Result<(), Error>;
+}
+
+/// Streaming TLV ucode parser for small kernel stacks: invokes `sink` in place without
+/// constructing the full 4.6 KiB `Image` struct on the stack.
+#[inline(always)]
+pub fn visit_ucode<'a, S: SectionSink<'a>>(
+    bytes: &'a [u8],
+    sink: &mut S,
+) -> Result<(u32, u32, &'a [u8]), Error> {
+    if bytes.len() <= HEADER_LEN {
+        return Err(Error::Size);
+    }
+    if le32(bytes, 0)? != 0 || le32(bytes, 4)? != TLV_MAGIC {
+        return Err(Error::Magic);
+    }
+    let mut core_release = le32(bytes, 72)?;
+    let mut build = le32(bytes, 76)?;
+    let mut iml: &'a [u8] = &[];
+    let mut lmac_count = 0usize;
+    let mut umac_count = 0usize;
+    let mut paging_count = 0usize;
+    let mut phase = SectionPhase::Lmac;
+    let mut pos = HEADER_LEN;
+
+    while let Some((tlv_type, payload)) = next_tlv(bytes, &mut pos)? {
+        match tlv_type {
+            TLV_SEC_RT => {
+                if payload.len() < 4 {
+                    return Err(Error::TlvLength);
+                }
+                let offset = le32(payload, 0)?;
+                let data = &payload[4..];
+                if offset == CPU1_CPU2_SEPARATOR {
+                    if phase != SectionPhase::Lmac || lmac_count == 0 {
+                        return Err(Error::SectionOrder);
+                    }
+                    phase = SectionPhase::Umac;
+                } else if offset == PAGING_SEPARATOR {
+                    if phase != SectionPhase::Umac || umac_count == 0 {
+                        return Err(Error::SectionOrder);
+                    }
+                    phase = SectionPhase::Paging;
+                } else {
+                    if data.is_empty() {
+                        return Err(Error::TlvLength);
+                    }
+                    let sec = Section { offset, data };
+                    let kind = match phase {
+                        SectionPhase::Lmac => {
+                            if lmac_count >= MAX_LMAC_SECTIONS {
+                                return Err(Error::SectionCount);
+                            }
+                            lmac_count += 1;
+                            0u8
+                        }
+                        SectionPhase::Umac => {
+                            if umac_count >= MAX_UMAC_SECTIONS {
+                                return Err(Error::SectionCount);
+                            }
+                            umac_count += 1;
+                            1u8
+                        }
+                        SectionPhase::Paging => {
+                            if paging_count >= MAX_PAGING_SECTIONS {
+                                return Err(Error::SectionCount);
+                            }
+                            paging_count += 1;
+                            2u8
+                        }
+                    };
+                    sink.push(kind, sec)?;
+                }
+            }
+            TLV_NUM_OF_CPU => {
+                if payload.len() != 4 {
+                    return Err(Error::TlvLength);
+                }
+                if le32(payload, 0)? != 2 {
+                    return Err(Error::UnsupportedCpuCount);
+                }
+            }
+            TLV_FW_VERSION => {
+                if payload.len() < 8 {
+                    return Err(Error::TlvLength);
+                }
+                core_release = le32(payload, 0)?;
+                build = le32(payload, 4)?;
+            }
+            TLV_IML => {
+                if payload.is_empty() {
+                    return Err(Error::MissingIml);
+                }
+                iml = payload;
+            }
+            _ => {}
+        }
+    }
+
+    if iml.is_empty() {
+        return Err(Error::MissingIml);
+    }
+    if lmac_count == 0 || umac_count == 0 {
+        return Err(Error::MissingSections);
+    }
+    Ok((core_release, build, iml))
+}
+
+/// Streaming PNVM SKU selector returning the exact two unfragmented payload slices for BE200.
+#[inline(always)]
+pub fn select_pnvm_pair<'a>(
+    bytes: &'a [u8],
+    sku_id: [u32; 3],
+    hw: HardwareType,
+) -> Result<(&'a [u8], &'a [u8], u32, bool), Error> {
+    if bytes.is_empty() {
+        return Err(Error::Size);
+    }
+    let mut pos = 0usize;
+    let mut found: Option<(&'a [u8], &'a [u8], u32, bool)> = None;
+
+    while let Some((tlv_type, payload)) = next_tlv(bytes, &mut pos)? {
+        if tlv_type != TLV_PNVM_SKU {
+            continue;
+        }
+        if payload.len() < 12 {
+            return Err(Error::TlvLength);
+        }
+        let entry_sku = [le32(payload, 0)?, le32(payload, 4)?, le32(payload, 8)?];
+        if entry_sku != sku_id {
+            continue;
+        }
+        let mut version = 0u32;
+        let mut hw_match = false;
+        let mut c0: &'a [u8] = &[];
+        let mut c1: &'a [u8] = &[];
+        let mut count = 0usize;
+        let mut sub_pos = pos;
+        while let Some((sub_type, sub_payload)) = next_tlv(bytes, &mut sub_pos)? {
+            match sub_type {
+                TLV_PNVM_SKU => break,
+                TLV_PNVM_VERSION => {
+                    if sub_payload.len() >= 4 {
+                        version = le32(sub_payload, 0)?;
+                    }
+                }
+                TLV_HW_TYPE => {
+                    if !hw_match && sub_payload.len() >= 4 {
+                        let mac_type = le16(sub_payload, 0)?;
+                        let rf_id = le16(sub_payload, 2)?;
+                        if mac_type == hw.mac_type && rf_id == hw.rf_id {
+                            hw_match = true;
+                        }
+                    }
+                }
+                TLV_SEC_RT => {
+                    if sub_payload.len() < 4 {
+                        return Err(Error::TlvLength);
+                    }
+                    if le32(sub_payload, 0)? == PNVM_DEPRECATED_SEPARATOR {
+                        continue;
+                    }
+                    let data = &sub_payload[4..];
+                    if data.is_empty() {
+                        return Err(Error::TlvLength);
+                    }
+                    if count == 0 {
+                        c0 = data;
+                    } else if count == 1 {
+                        c1 = data;
+                    } else {
+                        return Err(Error::SectionCount);
+                    }
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        if hw_match && count == 2 && found.is_none() {
+            let reduced = (sku_id[0] & PNVM_REDUCED_CAP_BIT) != 0 && hw.rf_id == RF_TYPE_FM;
+            found = Some((c0, c1, version, reduced));
+        }
+    }
+
+    found.ok_or(Error::NotFound)
+}

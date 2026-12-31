@@ -126,6 +126,9 @@ public:
     uint64_t mapBar0() override { if (!isOpen || isMapped) return 0; isMapped = true; return 0x4000; }
     void unmap() override { isMapped = false; }
     void sleepMs(unsigned) override {}
+#ifdef WA_EVENT_PROBE
+    uint64_t uptimeUs() const override { return 0; }
+#endif
     int messageInterrupt() override { return 0; }
     bool checkDma32() override { return true; }
 
@@ -494,6 +497,10 @@ public:
 
 class SimHost final : public Host {
 public:
+#ifdef WA_EVENT_PROBE
+    DeliveryProbes probeState{};
+    DeliveryProbes &probes() override { return probeState; }
+#endif
     unsigned foundCount = 0;
     bool scanDone = false;
     Result scanResult = Result::Failed;

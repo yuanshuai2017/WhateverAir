@@ -1,0 +1,145 @@
+#include "board.hpp"
+
+namespace wa::intel::be200 {
+
+namespace {
+const char *bootReason(bz::BootStatus s) {
+    switch (s) {
+        case bz::BootStatus::Ok: return "ok";
+        case bz::BootStatus::InvalidInput: return "invalid-input";
+        case bz::BootStatus::PciUnavailable: return "pci-unavailable";
+        case bz::BootStatus::WrongDevice: return "wrong-device";
+        case bz::BootStatus::BarMapFailed: return "bar-map-failed";
+        case bz::BootStatus::OwnershipTimeout: return "ownership-timeout";
+        case bz::BootStatus::WrongHardwareId: return "wrong-hardware-id";
+        case bz::BootStatus::RfKill: return "rfkill";
+        case bz::BootStatus::ActivateTimeout: return "activate-timeout";
+        case bz::BootStatus::DmaAllocFailed: return "dma-alloc-failed";
+        case bz::BootStatus::IoFailed: return "io-failed";
+        case bz::BootStatus::AliveInvalid: return "alive-invalid";
+        case bz::BootStatus::AliveFailed: return "alive-failed";
+    }
+    return "unknown";
+}
+} // namespace
+
+Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckPolicy directOwners) {
+    if (current || radio.blocked) return nullptr;
+    auto &summary = radio.metrics;
+    const bool first = summary.boots == 0;
+    if (!control.apply(first ? Step::Init : Step::Resume, first ? 1 : 0)) {
+        radio.blocked = true;
+        summary.isolated = 1;
+        faultStep = where = "session";
+        faultResult = detail = "control";
+        ++summary.failures;
+        return nullptr;
+    }
+    ++summary.boots;
+
+    bz::BootImages images{};
+    if (!loadEmbeddedUcode(ucode, images)) {
+        faultStep = where = "firmware";
+        faultResult = detail = "ucode-parse";
+        ++summary.failures;
+        return nullptr;
+    }
+
+    PnvmChunks pnvm{};
+    pnvm.resolve = &resolveEmbeddedPnvm;
+
+    current = new (Placement{memory}) Machine(pci, dma, radio, control, ids, host, auth, &io, useMsix);
+    auto &m = *current;
+    m.session.restoreStats(summary.station);
+
+    where = "boot";
+    const bool kicked = m.start(images, pnvm, 64, owners, directOwners);
+    const bool ready = kicked && m.waitBootReady(2000);
+    if (ready) {
+        if (first) __builtin_memcpy(radio.address, m.bootState().info().macAddress, 6);
+        if (__builtin_memcmp(radio.address, m.bootState().info().macAddress, 6)) {
+            where = "address";
+            detail = "address-changed";
+        } else {
+            summary.online = 1;
+            where = "running";
+            detail = "ok";
+            refresh(radio);
+            return &m.session;
+        }
+    } else {
+        const auto err = m.bootState().info().lastError;
+        if (err != bz::BootStatus::Ok) {
+            where = "boot";
+            detail = bootReason(err);
+        } else if (!m.bootState().info().alive) {
+            where = "alive";
+            detail = "timeout";
+        } else if (!m.pnvmState().isReady()) {
+            where = "pnvm";
+            detail = m.pnvmState().status() ? "pnvm-status" : "pnvm-timeout";
+        } else {
+            where = "mld";
+            detail = "mac-open-failed";
+        }
+    }
+    stop(radio, Cause::Hardware);
+    return nullptr;
+}
+
+bool Board::stop(Radio &radio, Cause why) {
+    if (!current) return !radio.blocked;
+    auto &m = *current;
+    auto &summary = radio.metrics;
+    const bool failed = why == Cause::Hardware;
+    if (failed) {
+        ++summary.failures;
+        if (summary.online) {
+            where = "runtime";
+            detail = "runtime-exit";
+        }
+        faultStep = where;
+        faultResult = detail;
+        summary.faultBoot = summary.boots;
+    }
+    summary.online = 0;
+    summary.exit = uint8_t(why);
+    const bool safe = m.shutdown(why);
+    ++summary.stops;
+    refresh(radio);
+    if (!safe) {
+        radio.blocked = true;
+        summary.isolated = 1;
+    }
+    current->~Machine();
+    current = nullptr;
+    erase(memory, sizeof(memory));
+    return safe;
+}
+
+void Board::snapshot(const Machine &m) {
+    auto &s = hardware;
+    const auto &b = m.bootState().info();
+    s.error = uint32_t(b.lastError);
+    s.hwRev = b.hwRev;
+    s.hwRfId = b.hwRfId;
+    s.alive = b.alive ? 1u : 0u;
+    s.pnvmReady = m.pnvmState().isReady() ? 1u : 0u;
+    s.pnvmStatus = m.pnvmState().status();
+    s.ready = m.isReady() ? 1u : 0u;
+    s.faulted = m.isFaulted() ? 1u : 0u;
+    s.irqActive = m.isIrqActive() ? 1u : 0u;
+    s.irqEdges = m.irqEdges();
+    s.cmdPending = m.cmdState().pending();
+    s.txPending = m.txState().pending();
+    s.rxReadIdx = m.rxState().readIndex();
+    s.associated = m.mldState().isAssociated() ? 1u : 0u;
+    s.scanning = m.scanState().isRunning() ? 1u : 0u;
+#ifdef WA_AWDL
+    s.awdlActive = m.awdlState().hasLink() ? 1u : 0u;
+#else
+    s.awdlActive = 0u;
+#endif
+}
+
+} // namespace wa::intel::be200

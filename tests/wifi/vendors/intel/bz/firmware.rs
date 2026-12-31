@@ -166,6 +166,37 @@ fn main() {
     verify_negative_ucode(&ucode);
     verify_negative_pnvm(&pnvm);
 
+    // Verify streaming kernel-stack helpers match full Image / PnvmImage parsers identically.
+    struct CountSink(usize, usize, usize);
+    impl<'a> firmware::SectionSink<'a> for CountSink {
+        fn push(&mut self, kind: u8, sec: Section<'a>) -> Result<(), Error> {
+            assert!(!sec.data.is_empty() && sec.data.len() <= 32768);
+            match kind {
+                0 => self.0 += 1,
+                1 => self.1 += 1,
+                2 => self.2 += 1,
+                _ => panic!("unexpected section kind"),
+            }
+            Ok(())
+        }
+    }
+    let mut sink = CountSink(0, 0, 0);
+    let (v_core, v_build, v_iml) = firmware::visit_ucode(&ucode, &mut sink).expect("visit_ucode");
+    assert_eq!(v_core, img.core_release());
+    assert_eq!(v_build, img.build());
+    assert_eq!(v_iml, img.iml());
+    assert_eq!(sink.0, img.lmac_sections().len());
+    assert_eq!(sink.1, img.umac_sections().len());
+    assert_eq!(sink.2, img.paging_sections().len());
+
+    let (p0, p1, pver, preduced) =
+        firmware::select_pnvm_pair(&pnvm, [0x0005_1120, 0, 0], BE200_HW).expect("select_pnvm_pair");
+    assert_eq!(p0, ext_pnvm.chunks()[0]);
+    assert_eq!(p1, ext_pnvm.chunks()[1]);
+    assert_eq!(pver, ext_pnvm.version());
+    assert_eq!(preduced, ext_pnvm.reduced_cap());
+    assert!(firmware::select_pnvm_pair(&pnvm, [0xdead_beef, 0, 0], BE200_HW).is_err());
+
     println!(
         "BE200 c110 firmware check passed: core={} lmac={} umac={} paging={} iml={}B pnvm={}B",
         img.core_release(),

@@ -103,11 +103,26 @@ class Product(unittest.TestCase):
     def test_vendor_selection_and_archive_names(self):
         from tools import vendors
         from tools.core import reproduce
-        self.assertEqual(vendors.selected("all"), ("mediatek",))
-        self.assertEqual(reproduce.outputs("all"), reproduce.outputs())
+        self.assertEqual(vendors.selected("all"), ("mediatek", "intel"))
         self.assertEqual(reproduce.outputs(), ("WhateverAir-MediaTek-v1.0.0-RELEASE.zip",
                                                "WhateverAir-MediaTek-v1.0.0-DEBUG.zip", "SHA256SUMS.txt"))
+        self.assertEqual(reproduce.outputs("intel"), ("WhateverAir-Intel-v1.0.0-RELEASE.zip",
+                                                      "WhateverAir-Intel-v1.0.0-DEBUG.zip", "SHA256SUMS.txt"))
+        self.assertEqual(reproduce.outputs("all"), (
+            "WhateverAir-MediaTek-v1.0.0-RELEASE.zip",
+            "WhateverAir-MediaTek-v1.0.0-DEBUG.zip",
+            "WhateverAir-Intel-v1.0.0-RELEASE.zip",
+            "WhateverAir-Intel-v1.0.0-DEBUG.zip",
+            "SHA256SUMS.txt",
+        ))
         self.assertEqual(distribution.add_entries("mediatek"), distribution.add_entries())
+        intel_entries = distribution.add_entries("intel")["Kernel"]["Add"]
+        self.assertEqual(len(intel_entries), 2)
+        self.assertEqual(intel_entries[0]["BundlePath"], "WhateverAir-Intel-macOS26.kext")
+        self.assertEqual(intel_entries[0]["ExecutablePath"], "Contents/MacOS/WhateverAir-Intel-macOS26")
+        self.assertEqual(intel_entries[1]["BundlePath"], "WhateverBT-Intel-macOS26.kext")
+        self.assertEqual(intel_entries[1]["ExecutablePath"], "Contents/MacOS/WhateverBTIntel")
+        self.assertNotIn("Lilu.kext", intel_entries[1]["Comment"])
 
     def test_release_notes(self):
         live = distribution.release_notes("1.0.0")

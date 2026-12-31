@@ -42,12 +42,23 @@ constexpr uint32_t msixFhIntCausesAd = msixBase + 0x800;
 constexpr uint32_t msixFhIntMaskAd = msixBase + 0x804;
 constexpr uint32_t msixHwIntCausesAd = msixBase + 0x808;
 constexpr uint32_t msixHwIntMaskAd = msixBase + 0x80c;
+constexpr uint32_t msixRxIvarAdReg = msixBase + 0x880;
+constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
+
+// Interrupt masks verified against Linux iwl-csr.h (CSR_INI_SET_MASK & msix_{fh,hw}_int_causes).
+constexpr uint32_t intInitMask = 0xba0000cfu;
+constexpr uint32_t msixFhInitMask = 0x002b0001u;
+constexpr uint32_t msixHwInitMask = 0x6a0000efu;
+constexpr uint32_t msixNonAutoClearWord = 0x80808080u;
 
 // PRPH / GP2 constants from cfg/bz.c and iwl-prph.h.
 constexpr uint32_t umacPrphOffset = 0x300000;
 constexpr uint32_t gp2RegAddr = 0xd02c68;
 constexpr uint32_t prphMaskBz = 0x00ffffffu;
 constexpr uint32_t prphAccessSizeDword = 3u << 24;
+constexpr uint32_t uregChick = 0xa05c00u;
+constexpr uint32_t uregChickMsiEnable = 1u << 24;
+constexpr uint32_t uregChickMsixEnable = 1u << 25;
 constexpr uint32_t uregDoorbellToIsr6 = 0xa05c04u;
 constexpr uint32_t doorbellPnvmBit = 1u << 20;
 

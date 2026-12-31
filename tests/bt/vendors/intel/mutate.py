@@ -1,0 +1,64 @@
+"""Targeted mutation verification for Intel BE200 Bluetooth loader."""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from tools.core.common import ROOT, WARN, SAN, require
+
+
+MUTATIONS = [
+    ("skip_rsa_css_check",
+     "if (bytes[0] != 0x06 || le32(bytes + 4) * 4u != rsaHeaderLen ||\n            le32(bytes + 8) != cssVerRsa)",
+     "if (false)"),
+    ("skip_ecdsa_header_send",
+     "if (!secureSend(0x00, img.bytes + rsaHeaderLen, 128, sawDone, doneOk) ||",
+     "if (false ||"),
+    ("skip_secure_send_result_check",
+     "if (ev[0] == 0xff && n >= 7 && ev[2] == 0x06) return ev[3] == 0;",
+     "if (ev[0] == 0xff && n >= 7 && ev[2] == 0x06) return true;"),
+    ("skip_secure_send_inline_result",
+     "doneOk = (ev[3] == 0);",
+     "doneOk = true;"),
+    ("wrong_reset_boot_addr",
+     "uint8_t(bootAddr & 0xffu), uint8_t((bootAddr >> 8) & 0xffu),",
+     "0x00, 0x00,"),
+    ("skip_ddc_load",
+     "if (!loadDdc()) return false;",
+     "if (false && !loadDdc()) return false;"),
+    ("skip_event_mask",
+     "if (!hciControl(opSetEventMask, mask, sizeof(mask))) return false;",
+     "(void)mask;"),
+    ("skip_ddc_validation",
+     "if (len < 3 || size - pos < 1u + len) return false;",
+     "if (false && (len < 3 || size - pos < 1u + len)) return false;"),
+]
+
+
+def main():
+    work = Path(sys.argv[1])
+    iml, op, ddc = sys.argv[2], sys.argv[3], sys.argv[4]
+    src = (ROOT / "bt/vendors/intel/be200.hpp").read_text()
+    mut_root = work / "bt-intel-mut"
+    for name, old, new in MUTATIONS:
+        require(old in src, f"Mutation pattern missing: {name}")
+        case = mut_root / name
+        hdr = case / "bt/vendors/intel/be200.hpp"
+        hdr.parent.mkdir(parents=True, exist_ok=True)
+        hdr.write_text(src.replace(old, new, 1))
+        exe = case / "controller"
+        comp = subprocess.run(
+            ["xcrun", "clang++", "-std=c++17", *WARN, *SAN, "-I", str(case), "-I", str(ROOT),
+             str(ROOT / "tests/bt/vendors/intel/controller.cpp"), "-o", str(exe)],
+            capture_output=True, text=True,
+        )
+        require(comp.returncode == 0, f"Mutation {name} failed to compile:\n{comp.stderr}")
+        res = subprocess.run([str(exe), iml, op, ddc], capture_output=True, text=True)
+        require(res.returncode != 0, f"Mutation SURVIVED: {name}")
+        shutil.rmtree(case)
+    print(f"All {len(MUTATIONS)}/{len(MUTATIONS)} Intel Bluetooth mutations KILLED")
+
+
+if __name__ == "__main__":
+    main()
