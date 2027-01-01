@@ -180,9 +180,9 @@ void testStationLifecycleAndPersistentMac0() {
     ap.capability = 0x400; // shortSlot
     assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
     assert(mld.hasLink() && !mld.isAssociated());
-    // Expect PHY_CONTEXT(ADD, grpLegacy=0, lmacId=0), LINK_CONFIG(ADD), STA_CONFIG(ADD), all wire version 0.
+    // Expect PHY_CONTEXT(ADD, wire grpLong=1 per iwl-trans.c:361, lmacId=0), LINK_CONFIG(ADD), STA_CONFIG(ADD).
     assert(pci.cmds.size() == 3);
-    assert(pci.cmds[0].groupId == mld_cmd::grpLegacy && pci.cmds[0].cmd == mld_cmd::phyContext &&
+    assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
     {
         PhyContextCmd pc0{};

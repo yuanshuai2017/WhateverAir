@@ -418,6 +418,10 @@ public:
             CmdHeaderWide wh{};
             memcpy(&wh, buf, sizeof(wh));
             assert(wh.version == mld_cmd::wireVersion);
+            // Verified against Linux iwl-trans.c:361-364 & live BE200 silicon (UMAC 0x20000038 BAD_COMMAND):
+            // wide HCMD transport MUST rewrite group_id 0 to IWL_ALWAYS_LONG_GROUP (0x01) on wire!
+            assert(wh.groupId != cmdGroupLegacy &&
+                   "BE200 firmware rejects wide HCMDs with group_id == 0 (UMAC 0x20000038)");
             // Verified against Linux mld/fw.c:295-318,491-565: boot/init HCMDs MUST be strictly
             // sequential (previous command already acknowledged before submitting the next)!
             if (observer && !observer->isReady()) {
@@ -465,7 +469,7 @@ public:
             }
 
             uint32_t ok = 0;
-            if (!(assertOnPhyCfg && wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyConfig)) {
+            if (!(assertOnPhyCfg && wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyConfig)) {
                 injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
             }
 
@@ -475,7 +479,7 @@ public:
                 memcpy(&cfg, buf + sizeof(wh), sizeof(cfg));
                 assert(cfg.initFlags == 4u);
                 initExtSeen = true;
-            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyConfig) {
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyConfig) {
                 PhyCfgCmdV3 cfg{};
                 assert(wh.length == sizeof(cfg));
                 memcpy(&cfg, buf + sizeof(wh), sizeof(cfg));
@@ -503,13 +507,13 @@ public:
                 }
                 // Firmware delivers INIT_COMPLETE_NOTIF after PHY_CONFIGURATION_CMD!
                 injectRx(mld_cmd::grpLegacy, mld_cmd::initCompleteNotif, 0, seqRxNotificationBit, nullptr, 0);
-            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::mccUpdate) {
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::mccUpdate) {
                 MccUpdateCmd mcc{};
                 assert(wh.length == sizeof(mcc));
                 memcpy(&mcc, buf + sizeof(wh), sizeof(mcc));
                 assert(mcc.mcc == 0x5a5au && mcc.sourceId == 0x10u);
                 mccUpdateSeen = true;
-            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::txAntConfig) {
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::txAntConfig) {
                 TxAntCfgCmd ant{};
                 assert(wh.length == sizeof(ant));
                 memcpy(&ant, buf + sizeof(wh), sizeof(ant));
@@ -519,7 +523,7 @@ public:
                 SocConfigCmd soc{};
                 assert(wh.length == sizeof(soc));
                 memcpy(&soc, buf + sizeof(wh), sizeof(soc));
-                assert(soc.flags == 1u && soc.latency == 0u);
+                assert(soc.flags == 3u && soc.latency == 12000u);
                 socCfgSeen = true;
             } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::rfhQueueConfig) {
                 assert(wh.length == sizeof(RfhQueueConfigCmd));
@@ -530,7 +534,7 @@ public:
                 memcpy(&scfg, buf + sizeof(wh), sizeof(scfg));
                 assert(scfg.txChains == 3u && scfg.rxChains == 3u);
                 scanCfgSeen = true;
-            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::powerTable) {
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::powerTable) {
                 DevicePowerCmd pwr{};
                 assert(wh.length == sizeof(pwr));
                 memcpy(&pwr, buf + sizeof(wh), sizeof(pwr));

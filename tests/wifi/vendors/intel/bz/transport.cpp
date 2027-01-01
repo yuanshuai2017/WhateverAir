@@ -363,7 +363,8 @@ void testFullPhase1Pipeline() {
     // Double-ack must fail cleanly.
     assert(!cmdRing.acknowledge(rxLog[0].seq));
 
-    // 4. Legacy group (groupId == 0) HCMD MUST still use 8-byte CmdHeaderWide on BZ Gen3!
+    // 4. Legacy group (groupId == 0) HCMD MUST be rewritten to LONG_GROUP (0x01) on wire
+    //    per Linux iwl-trans.c:361-364 (wide_cmd_header -> DEF_ID); BE200 UMAC asserts 0x20000038 on group 0!
     const uint8_t legacyBody[4] = {0xaa, 0xbb, 0xcc, 0xdd};
     uint16_t legacySeq = 0;
     assert(cmdRing.submit(pci, cmdGroupLegacy, 0x6a, 0, legacyBody, sizeof(legacyBody), legacySeq));
@@ -376,7 +377,7 @@ void testFullPhase1Pipeline() {
     const uint8_t *legacyBuf = dma.lookupMut(tfd1.tbs[0].addr, tfd1.tbs[0].len);
     CmdHeaderWide legacyHdr{};
     memcpy(&legacyHdr, legacyBuf, sizeof(legacyHdr));
-    assert(legacyHdr.groupId == cmdGroupLegacy && legacyHdr.cmd == 0x6a && legacyHdr.version == 0);
+    assert(legacyHdr.groupId == cmdGroupLong && legacyHdr.cmd == 0x6a && legacyHdr.version == 0);
     assert(legacyHdr.sequence == legacySeq && legacyHdr.length == sizeof(legacyBody));
     assert(memcmp(legacyBuf + sizeof(legacyHdr), legacyBody, sizeof(legacyBody)) == 0);
     assert(cmdRing.acknowledge(legacySeq));
@@ -403,7 +404,7 @@ void testFullPhase1Pipeline() {
     reassembled.insert(reassembled.end(), tb1, tb1 + tfd2.tbs[1].len);
     CmdHeaderWide bigHdr{};
     memcpy(&bigHdr, reassembled.data(), sizeof(bigHdr));
-    assert(bigHdr.groupId == cmdGroupLegacy && bigHdr.cmd == 0x6a && bigHdr.version == 0);
+    assert(bigHdr.groupId == cmdGroupLong && bigHdr.cmd == 0x6a && bigHdr.version == 0);
     assert(bigHdr.sequence == bigSeq && bigHdr.length == sizeof(bigBody));
     assert(memcmp(reassembled.data() + sizeof(bigHdr), bigBody, sizeof(bigBody)) == 0);
     assert(cmdRing.acknowledge(bigSeq));

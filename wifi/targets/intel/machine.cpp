@@ -233,7 +233,9 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
             break;
         }
         case BootPhase::WaitSocCfgRsp: {
-            bz::SocConfigCmd soc{1u, 0u};
+            // Verified against Linux cfg/bz.c:83-90 (iwl_gl_mac_cfg) & fw/init.c:75-97:
+            // discrete BE200 sets DISCRETE (BIT 0) | LOW_LATENCY (BIT 1) and xtal_latency = 12000.
+            bz::SocConfigCmd soc{3u, 12000u};
             ok = cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::socConfig,
                                 bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&soc),
                                 sizeof(soc), seq);

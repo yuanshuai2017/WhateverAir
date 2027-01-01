@@ -190,15 +190,16 @@ bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version
     const uint32_t slot = writePtr;
     const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
 
-    // Verified against Linux pcie/internal.h:264-273 & pcie/tx-gen2.c:1165,1223-1299:
-    // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide, and FH hardware requires
-    // TB0 <= IWL_FIRST_TB_SIZE (20 B) in a separate 64-byte aligned buffer (FH writes back to TB0);
-    // any bytes beyond 20 B are placed in TB1.
+    // Verified against Linux iwl-trans.c:361-364, pcie/internal.h:264-273 & pcie/tx-gen2.c:1165,1223-1299:
+    // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide, rewrites legacy group 0x00 to
+    // IWL_ALWAYS_LONG_GROUP (0x01, DEF_ID) on wire (BE200 UMAC asserts 0x20000038 on group 0),
+    // and splits TB0 <= IWL_FIRST_TB_SIZE (20 B) into a separate 64-byte aligned buffer.
+    const uint8_t wireGroup = (groupId == cmdGroupLegacy && cmd != 0x02u) ? cmdGroupLong : groupId;
     uint8_t *buf = payloads[slot].cpu;
     uint8_t *staging = buf + firstTbAlign;
     CmdHeaderWide wh{};
     wh.cmd = cmd;
-    wh.groupId = groupId;
+    wh.groupId = wireGroup;
     wh.sequence = seq;
     wh.length = payloadLen;
     wh.version = version;

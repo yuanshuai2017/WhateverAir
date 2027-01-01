@@ -296,9 +296,9 @@ public:
             const uint8_t *buf = tfdBytes.data();
             CmdHeaderWide wh{};
             memcpy(&wh, buf, sizeof(wh));
-            // BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE on grpLong (0x01/0x77)!
+            // BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or raw legacy group 0x00 on wire!
             assert(!(wh.groupId == mld_cmd::grpMacConf && wh.cmd == 0x0e));
-            assert(!(wh.groupId == mld_cmd::grpLong && wh.cmd == 0x77));
+            assert(wh.groupId != cmdGroupLegacy);
             assert(wh.version == mld_cmd::wireVersion);
 
             if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::scdQueueConfig) {
@@ -338,9 +338,11 @@ public:
             }
 
             uint32_t ok = 0;
+            assert(wh.groupId != cmdGroupLegacy &&
+                   "BE200 firmware rejects wide HCMDs with group_id == 0 (UMAC 0x20000038)");
             injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
 
-            if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyConfig) {
+            if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyConfig) {
                 injectRx(mld_cmd::grpLegacy, mld_cmd::initCompleteNotif, 0, seqRxNotificationBit, nullptr, 0);
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::auxSta) {
                 AuxStaCmd aux{};
@@ -365,7 +367,7 @@ public:
                     if (mc.action == uint32_t(CtxtAction::Add)) ++awdlMacAdds;
                     if (mc.action == uint32_t(CtxtAction::Remove)) ++awdlMacRemoves;
                 }
-            } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyContext) {
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyContext) {
                 PhyContextCmd pc{};
                 memcpy(&pc, buf + sizeof(wh), sizeof(pc));
                 assert(pc.lmacId == 0u);

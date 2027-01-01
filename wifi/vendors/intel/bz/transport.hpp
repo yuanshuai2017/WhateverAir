@@ -11,6 +11,7 @@ constexpr unsigned tfhNumTbs = 25;
 constexpr uint16_t firstTbSize = 20;   // IWL_FIRST_TB_SIZE (pcie/internal.h:264)
 constexpr uint32_t firstTbAlign = 64;  // IWL_FIRST_TB_SIZE_ALIGN (pcie/internal.h:265)
 constexpr uint8_t cmdGroupLegacy = 0x00;
+constexpr uint8_t cmdGroupLong = 0x01; // IWL_ALWAYS_LONG_GROUP (fw/api/cmdhdr.h:57)
 constexpr uint8_t cmdGroupRegNvm = 0x0c;
 constexpr uint8_t cmdAliveNtfy = 0x01;
 constexpr uint8_t cmdPnvmInitCompleteNtfy = 0xfe;

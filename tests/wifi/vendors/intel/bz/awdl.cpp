@@ -189,7 +189,7 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(awdl.hasLink() && awdl.usesOwnPhy() && awdl.phyId() == awdl_id::ownPhyId && awdl.channel() == ch149);
     assert(pci.cmds.size() == 2);
     PhyContextCmd pc{};
-    assert(pci.cmds[0].groupId == mld_cmd::grpLegacy && pci.cmds[0].cmd == mld_cmd::phyContext &&
+    assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
     assert(pc.idAndColor == awdl_id::ownPhyId && pc.action == uint32_t(CtxtAction::Add) &&

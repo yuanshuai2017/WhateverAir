@@ -26,7 +26,7 @@ constexpr uint8_t mccUpdate = 0xc8;          // grpLegacy, MCC_UPDATE_CMD (28 B)
 constexpr uint8_t socConfig = 0x01;          // grpSystem, SOC_CONFIGURATION_CMD (8 B)
 constexpr uint8_t initExtendedCfg = 0x03;    // grpSystem, INIT_EXTENDED_CFG_CMD (4 B)
 
-constexpr uint8_t phyContext = 0x08;         // grpLegacy (NOT grpLong!), PHY_CONTEXT_CMD (32 B)
+constexpr uint8_t phyContext = 0x08;         // grpLegacy -> wire grpLong 0x01, PHY_CONTEXT_CMD (32 B)
 constexpr uint8_t macConfig = 0x08;          // grpMacConf, MAC_CONFIG_CMD (56 B)
 constexpr uint8_t linkConfig = 0x09;         // grpMacConf, LINK_CONFIG_CMD (208 B)
 constexpr uint8_t staConfig = 0x0a;          // grpMacConf, STA_CONFIG_CMD (112 B)
