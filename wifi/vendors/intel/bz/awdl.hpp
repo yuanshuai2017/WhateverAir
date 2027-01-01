@@ -126,7 +126,7 @@ class AwdlController {
 
     bool sendMac(CtxtAction action, uint16_t &seq);
     bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
-    bool sendLink(CtxtAction action, uint32_t phyId, ChannelSpec ch, uint16_t &seq);
+    bool sendLink(CtxtAction action, bool active, uint32_t phyId, ChannelSpec ch, uint16_t &seq);
     bool sendSta(const MacAddress &remote, const LinkPhy &phy, uint16_t &seq);
     bool sendTlc(const LinkPhy &phy, uint16_t &seq);
     bool clearStaAndBa();
@@ -137,7 +137,7 @@ public:
     AwdlController(const AwdlController &) = delete;
     AwdlController &operator=(const AwdlController &) = delete;
 
-    SettingResult setIdentity(const MacAddress &mac, bool on);
+    SettingResult setIdentity(const MacAddress &mac, bool on, uint16_t *outSeq = nullptr);
     bool tune(ChannelSpec target, ChannelSpec stationHome);
     bool leaveChannel();
     bool close();

@@ -73,12 +73,18 @@ bool MldController::sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool 
     MacConfigCmd req{};
     req.idAndColor = 0;
     req.action = uint32_t(action);
-    req.macType = mac_type::bssSta;
-    __builtin_memcpy(req.localMldAddr, localMac.bytes, 6);
-    req.filterFlags = mac_filter::acceptGrp | mac_filter::acceptBeacon;
-    req.wifiGen.heSupport = heEnabled ? 1 : 0;
-    req.client.isAssoc = isAssoc ? 1 : 0;
-    req.client.assocId = isAssoc ? aid : 0;
+    if (action != CtxtAction::Remove) {
+        // Verified against Linux mld/iface.c:251-265,453-463: REMOVE carries only id+action;
+        // ADD never sets is_assoc=1.
+        req.macType = mac_type::bssSta;
+        __builtin_memcpy(req.localMldAddr, localMac.bytes, 6);
+        req.filterFlags = mac_filter::acceptGrp | mac_filter::acceptBeacon;
+        req.wifiGen.heSupport = heEnabled ? 1 : 0;
+        if (action != CtxtAction::Add) {
+            req.client.isAssoc = isAssoc ? 1 : 0;
+            req.client.assocId = isAssoc ? aid : 0;
+        }
+    }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
@@ -98,23 +104,35 @@ bool MldController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
 }
 
 bool MldController::sendLink(CtxtAction action, bool active, const Wmm *wmm, uint16_t &seq) {
+    // Verified against Linux mld/link.c:59-84,469-545:
+    // - ADD creates an inactive link with phy_id = FW_CTXT_ID_INVALID (0xffffffff) and modify_mask = 0.
+    // - MODIFY binds phy_id = 0 and activates/deactivates via modify_mask.
+    // - REMOVE sends only link_id + phy_id = 0xffffffff after deactivation.
     LinkConfigCmd req{};
     req.action = uint32_t(action);
     req.linkId = 0;
-    req.macId = 0;
-    req.phyId = (action == CtxtAction::Remove) ? 0xffffffffu : 0u;
-    __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
-    req.active = active ? 1u : 0u;
-    req.modifyMask = link_modify::active;
-    if (action != CtxtAction::Remove) {
-        req.modifyMask |= link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming;
-        req.cckRates = (activeChannel.band == 2) ? 0x0fu : 0u;
-        req.ofdmRates = 0xffu;
-        req.shortSlot = shortSlot ? 0x10u : 0u;
-        req.qosFlags = (wmm && wmm->active) ? 0x01u : 0u;
-        fillDefaultAcQos(req.ac, wmm);
-        req.bi = beaconInterval ? beaconInterval : 100u;
-        req.dtimInterval = dtimPeriod ? dtimPeriod : 1u;
+    if (action == CtxtAction::Remove) {
+        req.phyId = 0xffffffffu;
+    } else if (action == CtxtAction::Add) {
+        req.macId = 0;
+        req.phyId = 0xffffffffu;
+        __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
+    } else {
+        req.macId = 0;
+        req.phyId = active ? 0u : 0xffffffffu;
+        __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
+        req.active = active ? 1u : 0u;
+        req.modifyMask = link_modify::active;
+        if (active) {
+            req.modifyMask |= link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming;
+            req.cckRates = (activeChannel.band == 2) ? 0x0fu : 0u;
+            req.ofdmRates = 0xffu;
+            req.shortSlot = shortSlot ? 0x10u : 0u;
+            req.qosFlags = (wmm && wmm->active) ? 0x01u : 0u;
+            fillDefaultAcQos(req.ac, wmm);
+            req.bi = beaconInterval ? beaconInterval : 100u;
+            req.dtimInterval = dtimPeriod ? dtimPeriod : 1u;
+        }
     }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
@@ -144,6 +162,14 @@ bool MldController::openStationMac(const MacAddress &mac, uint16_t &outSeq) {
         return false;
     }
     macInstalled = true;
+    return true;
+}
+
+bool MldController::removeStationMac(uint16_t &outSeq) {
+    if (!macInstalled || phyInstalled || linkInstalled || staInstalled) return false;
+    if (!sendMac(CtxtAction::Remove, false, 0, false, outSeq)) return false;
+    macInstalled = false;
+    localMac = {};
     return true;
 }
 
@@ -177,8 +203,9 @@ bool MldController::prepare(const Profile &ap, ChannelSpec target) {
     if (!sendPhy(CtxtAction::Add, target, seq)) return false;
     phyInstalled = true;
 
-    if (!sendLink(CtxtAction::Add, true, nullptr, seq)) return false;
+    if (!sendLink(CtxtAction::Add, false, nullptr, seq)) return false;
     linkInstalled = true;
+    if (!sendLink(CtxtAction::Modify, true, nullptr, seq)) return false;
 
     if (!sendSta(apBssid, 0, LinkPhy::legacy(target), seq)) return false;
     staInstalled = true;
@@ -274,7 +301,10 @@ bool MldController::clear() {
         staInstalled = false;
     }
     if (linkInstalled) {
-        if (!sendLink(CtxtAction::Remove, false, nullptr, seq)) return false;
+        if (!sendLink(CtxtAction::Modify, false, nullptr, seq) ||
+            !sendLink(CtxtAction::Remove, false, nullptr, seq)) {
+            return false;
+        }
         linkInstalled = false;
     }
     if (phyInstalled) {

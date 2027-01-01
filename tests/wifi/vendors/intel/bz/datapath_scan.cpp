@@ -137,11 +137,12 @@ public:
 void testRxMpduAndGp2Clock() {
     Gp2RxClock clk;
 
-    // 1. Valid 5 GHz HE80 2x2 CCMP-decrypted QoS MPDU (26-byte MAC header + 8-byte CCMP ExtIV + 10-byte payload)
-    //    with 2-byte RX PAD enabled.
-    uint8_t buf[sizeof(RxMpduDescV3) + 2 + 44]{};
+    // 1. Valid 5 GHz HE80 2x2 CCMP-decrypted QoS MPDU (26B MAC hdr + 8B CCMP ExtIV + 2B MFLG2_PAD
+    //    inserted AFTER hdr+ExtIV per Linux mld/rx.c:2262-2271 + 10B body + 4B FCS in macFlags1).
+    uint8_t buf[sizeof(RxMpduDescV3) + 50]{};
     RxMpduDescV3 desc{};
-    desc.mpduLen = 44;
+    desc.mpduLen = 50; // 26 + 8 + 2 (pad) + 10 (body) + 4 (FCS)
+    desc.macFlags1 = 0x20u; // mic_crc_len = (0x20 >> 3) = 4 bytes FCS
     desc.macFlags2 = rx_status::mflg2Pad;
     desc.macPhyBand = (0u << 6); // 5 GHz (PHY_BAND_5 = 0)
     desc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::srcStaFound |
@@ -153,24 +154,46 @@ void testRxMpduAndGp2Clock() {
     desc.channel = 149;
     desc.gp2OnAirRise = 100000u;
     memcpy(buf, &desc, sizeof(desc));
-    uint8_t *mpdu = buf + sizeof(desc) + 2;
+    uint8_t *mpdu = buf + sizeof(desc);
     mpdu[0] = 0x88; // QoS Data (26-byte MAC header)
     mpdu[1] = 0x42; // FromDS + Protected
     // 8-byte CCMP ExtIV at offset 26: keyId=2, ExtIV=1, PN = 0x001122334455ULL.
     mpdu[26] = 0x55; mpdu[27] = 0x44; mpdu[28] = 0x00; mpdu[29] = uint8_t((2u << 6) | 0x20u);
     mpdu[30] = 0x33; mpdu[31] = 0x22; mpdu[32] = 0x11; mpdu[33] = 0x00;
-    mpdu[43] = 0x5a;
+    // 2-byte DWORD pad at offset 34..35; 10-byte body at 36..45; 4-byte FCS at 46..49.
+    mpdu[34] = 0x00; mpdu[35] = 0x00;
+    mpdu[45] = 0x5a;
+    mpdu[46] = 0xde; mpdu[47] = 0xad; mpdu[48] = 0xbe; mpdu[49] = 0xef;
 
     DecodedRxMpdu out{};
     // First GP2 sample establishes anchor -> Arrival precision.
     assert(decodeRxMpdu(buf, sizeof(buf), 5000000ULL, clk, out));
+    assert(out.frame == mpdu && out.padLen == 2u);
     assert(out.frameLen == 44 && out.macHdrLen == 26 && out.ccmpIvLen == 8);
-    assert(out.frame[0] == 0x88 && out.frame[43] == 0x5a);
+    assert(out.frame[0] == 0x88 && out.frame[26 + 8 + 2 + 9] == 0x5a);
     assert(out.band == 5 && out.channel == 149 && out.signalDbm == -49);
     assert(out.staId == 3 && out.ccmpDecrypted && !out.cipherRejected);
     assert(out.ccmpKeyId == 2 && out.ccmpPn == 0x001122334455ULL);
     assert(out.phyMode == wa::PhyMode::He && out.widthMHz == 80 && out.streams == 2);
     assert(out.moment.source == wa::RxMoment::Arrival && out.moment.us == 5000000ULL);
+
+    // 1a. Management Beacon with 4-byte trailing FCS (BE200 RADA disabled on mgmt, mld/rx.c:2229-2246).
+    {
+        uint8_t bcnBuf[sizeof(RxMpduDescV3) + 64]{};
+        RxMpduDescV3 bdesc{};
+        bdesc.mpduLen = 64; // 60-byte beacon + 4-byte FCS
+        bdesc.macFlags1 = 0x20u; // 4-byte FCS
+        bdesc.macPhyBand = (1u << 6); // 2.4 GHz
+        bdesc.status = rx_status::crcOk | rx_status::overrunOk;
+        bdesc.energyA = 42;
+        bdesc.channel = 6;
+        memcpy(bcnBuf, &bdesc, sizeof(bdesc));
+        bcnBuf[sizeof(bdesc)] = 0x80; // Beacon
+        DecodedRxMpdu bout{};
+        assert(decodeRxMpdu(bcnBuf, sizeof(bcnBuf), 5000500ULL, clk, bout));
+        assert(bout.frame == bcnBuf + sizeof(bdesc) && bout.padLen == 0u);
+        assert(bout.frameLen == 60u && bout.macHdrLen == 24u && bout.band == 2 && bout.channel == 6);
+    }
 
     // Second GP2 sample 1000 us later on air, dequeued 1200 us later -> Mapped time = 5001000 us!
     desc.gp2OnAirRise = 101000u;
@@ -195,9 +218,9 @@ void testRxMpduAndGp2Clock() {
     memcpy(buf, &desc, sizeof(desc));
     assert(!decodeRxMpdu(buf, sizeof(buf), 5003000ULL, clk, out));
 
-    // 4. Truncated buffer (mpduLen exceeds available bytes with PAD) must fail.
+    // 4. Truncated buffer (mpduLen exceeds available bytes) must fail.
     desc.status |= rx_status::crcOk;
-    desc.mpduLen = 45;
+    desc.mpduLen = 51;
     memcpy(buf, &desc, sizeof(desc));
     assert(!decodeRxMpdu(buf, sizeof(buf), 5004000ULL, clk, out));
 }
@@ -324,8 +347,9 @@ void testUmacScannerV18() {
 
     ScanReqUmacV18 req{};
     memcpy(&req, raw.data() + sizeof(wh), sizeof(req));
-    assert(req.uid == scanner.uid());
+    assert(req.uid == 0u && req.uid == scanner.uid());
     assert(req.oocPriority == 6u && req.scanParams.generalParams.scanPriority == 6u);
+    assert(req.scanParams.channelParams.flags == (1u << 5)); // IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER
     assert(req.scanParams.probeParams.preq.macHeader.offset == 0 &&
            req.scanParams.probeParams.preq.macHeader.len == 26u &&
            req.scanParams.probeParams.preq.buf[24] == 0u &&
@@ -378,6 +402,20 @@ void testUmacScannerV18() {
                       reinterpret_cast<const uint8_t *>(&comp), sizeof(comp)};
     assert(scanner.completeNotification(compMsg, doneOwner, wasAborted));
     assert(doneOwner == 77 && wasAborted && !scanner.isRunning());
+
+    // Repeated scans must keep uid < IWL_MAX_UMAC_SCANS (4) per Linux fw/api/scan.h:448.
+    for (unsigned round = 0; round < 6; ++round) {
+        assert(scanner.start(100 + round, plan, region, mac, seq) == wa::Submission::Accepted);
+        assert(scanner.uid() < 4u && scanner.uid() == 0u);
+        assert(ring.acknowledge(seq));
+        ScanCompleteUmac rc{};
+        rc.uid = scanner.uid();
+        rc.status = 0;
+        RxMessage rmsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit, true, false,
+                       reinterpret_cast<const uint8_t *>(&rc), sizeof(rc)};
+        assert(scanner.completeNotification(rmsg, doneOwner, wasAborted));
+        assert(doneOwner == 100 + round && !wasAborted);
+    }
 
     ring.reset();
     assert(dma.liveCount() == 0);

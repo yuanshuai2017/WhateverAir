@@ -344,7 +344,7 @@ BootStatus Boot::completeAlive(const uint8_t *payload, unsigned len) {
     return BootStatus::Ok;
 }
 
-bool Boot::stop() {
+bool Boot::quiesce() {
     bool ok = true;
     if (mapped) {
         if (msixMode) {
@@ -361,6 +361,11 @@ bool Boot::stop() {
         pci.sleepMs(10);
         ok = clearBits(csr::gpCntrl, csr::gpMacInit | csr::gpBzMacAccessReq) && ok;
     }
+    return ok;
+}
+
+bool Boot::release() {
+    bool ok = true;
     freeAllDma();
     if (mapped) {
         pci.unmap();
@@ -373,6 +378,12 @@ bool Boot::stop() {
     state.kicked = false;
     state.alive = false;
     return ok;
+}
+
+bool Boot::stop() {
+    const bool q = quiesce();
+    const bool r = release();
+    return q && r;
 }
 
 } // namespace wa::intel::bz

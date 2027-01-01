@@ -32,10 +32,14 @@ int main() {
         pos += frameLen;
 
         for (unsigned padded = 0; padded < 2; ++padded) {
+            const uint16_t hdrLen = dot11HeaderLen(frame, frameLen);
+            assert(hdrLen >= 24 && hdrLen <= frameLen);
             const unsigned padBytes = padded ? 2u : 0u;
-            std::vector<uint8_t> buf(sizeof(RxMpduDescV3) + padBytes + frameLen, 0);
+            const unsigned fcsBytes = padded ? 4u : 0u;
+            std::vector<uint8_t> buf(sizeof(RxMpduDescV3) + frameLen + padBytes + fcsBytes, 0);
             RxMpduDescV3 desc{};
-            desc.mpduLen = frameLen;
+            desc.mpduLen = uint16_t(frameLen + padBytes + fcsBytes);
+            desc.macFlags1 = fcsBytes ? 0x20u : 0u; // 4-byte trailing FCS per BE200 RADA
             desc.macFlags2 = padded ? rx_status::mflg2Pad : 0u;
             desc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::secNone;
             desc.channel = 149;
@@ -44,14 +48,20 @@ int main() {
             desc.rateNFlags = rate_v2::modHe | (2u << rate_v2::chanWidthPos) | rate_v2::nssMskV2;
             desc.gp2OnAirRise = uint32_t(nowUs);
             memcpy(buf.data(), &desc, sizeof(desc));
-            memcpy(buf.data() + sizeof(desc) + padBytes, frame, frameLen);
+            uint8_t *dst = buf.data() + sizeof(desc);
+            memcpy(dst, frame, hdrLen);
+            if (frameLen > hdrLen) memcpy(dst + hdrLen + padBytes, frame + hdrLen, frameLen - hdrLen);
 
             DecodedRxMpdu decoded{};
             assert(decodeRxMpdu(buf.data(), uint32_t(buf.size()), nowUs, clock, decoded));
             assert(decoded.channel == 149 && decoded.band == 5);
             assert(decoded.signalDbm == -48 && !decoded.ccmpDecrypted && !decoded.cipherRejected);
+            assert(decoded.padLen == padBytes && decoded.macHdrLen == hdrLen);
             assert(decoded.frameLen == frameLen);
-            assert(memcmp(decoded.frame, frame, frameLen) == 0);
+            assert(memcmp(decoded.frame, frame, hdrLen) == 0);
+            if (frameLen > hdrLen) {
+                assert(memcmp(decoded.frame + hdrLen + padBytes, frame + hdrLen, frameLen - hdrLen) == 0);
+            }
 
             // Reject frames with bad CRC or RX overrun.
             RxMpduDescV3 bad = desc;

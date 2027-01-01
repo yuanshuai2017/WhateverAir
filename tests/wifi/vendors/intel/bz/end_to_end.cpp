@@ -172,6 +172,7 @@ public:
         return out;
     }
 
+    bool openState() const { return isOpen; }
     bool open() override { if (isOpen) return false; isOpen = true; return true; }
     bool close() override { if (!isOpen) return false; isOpen = false; return true; }
     uint32_t identity() override { return pci_id::be200Combined; }
@@ -249,10 +250,30 @@ public:
     }
 
     void injectAirFrame(uint8_t channel, const uint8_t *dot11, uint16_t len, uint32_t gp2 = 50000u,
-                        uint32_t extraStatus = rx_status::secNone) {
-        std::vector<uint8_t> buf(sizeof(RxMpduDescV3) + len, 0);
+                        uint32_t extraStatus = rx_status::secNone, bool addFcs = true,
+                        bool addPadAfterIv = false) {
+        std::vector<uint8_t> framed;
+        if (addPadAfterIv) {
+            const unsigned hdrLen = (dot11[0] == 0x88) ? 26u : 24u;
+            const unsigned ivLen = (extraStatus & rx_status::decrypted) ? 8u : 0u;
+            const unsigned split = hdrLen + ivLen;
+            assert(split <= len);
+            framed.insert(framed.end(), dot11, dot11 + split);
+            framed.push_back(0);
+            framed.push_back(0);
+            framed.insert(framed.end(), dot11 + split, dot11 + len);
+        } else {
+            framed.assign(dot11, dot11 + len);
+        }
+        if (addFcs) {
+            const uint8_t fcs[4] = {0xde, 0xad, 0xbe, 0xef};
+            framed.insert(framed.end(), fcs, fcs + 4);
+        }
+        std::vector<uint8_t> buf(sizeof(RxMpduDescV3) + framed.size(), 0);
         RxMpduDescV3 desc{};
-        desc.mpduLen = len;
+        desc.mpduLen = uint16_t(framed.size());
+        desc.macFlags1 = addFcs ? 0x20u : 0u; // 4-byte FCS per BE200 RADA behavior
+        desc.macFlags2 = addPadAfterIv ? rx_status::mflg2Pad : 0u;
         desc.macPhyBand = (channel <= 14 ? 1u : 0u) << 6;
         desc.status = rx_status::crcOk | rx_status::overrunOk | extraStatus;
         desc.rateNFlags = rate_v2::modOfdm | rate_v2::antAb;
@@ -261,7 +282,7 @@ public:
         desc.channel = channel;
         desc.gp2OnAirRise = gp2;
         memcpy(buf.data(), &desc, sizeof(desc));
-        memcpy(buf.data() + sizeof(desc), dot11, len);
+        memcpy(buf.data() + sizeof(desc), framed.data(), framed.size());
         injectRx(cmdGroupLegacy, data_cmd::rxMpduCmd, 0, seqRxNotificationBit,
                  buf.data(), uint16_t(buf.size()));
     }
@@ -550,11 +571,22 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::macConfig) {
                 MacConfigCmd mc{};
                 memcpy(&mc, buf + sizeof(wh), sizeof(mc));
-                if (mc.action == uint32_t(CtxtAction::Add)) ++macAddCount;
-                if (mc.action == uint32_t(CtxtAction::Remove)) ++macRemoveCount;
+                if (mc.action == uint32_t(CtxtAction::Add)) {
+                    assert(mc.client.isAssoc == 0 && mc.client.assocId == 0 &&
+                           "Adding a MAC context with is_assoc=1 is forbidden in BE200 FW");
+                    ++macAddCount;
+                }
+                if (mc.action == uint32_t(CtxtAction::Remove)) {
+                    assert(mc.macType == 0 && mc.filterFlags == 0 &&
+                           "MAC_CONFIG_CMD REMOVE must clear macType/filterFlags");
+                    ++macRemoveCount;
+                }
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::linkConfig) {
                 LinkConfigCmd lc{};
                 memcpy(&lc, buf + sizeof(wh), sizeof(lc));
+                if (lc.action == uint32_t(CtxtAction::Add)) {
+                    assert(lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
+                }
                 if (lc.action == uint32_t(CtxtAction::Modify)) {
                     ++linkModifyCount;
                     lastLinkModify = lc;
@@ -568,6 +600,7 @@ public:
             } else if (wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac) {
                 ScanReqUmacV18 req{};
                 memcpy(&req, buf + sizeof(wh), sizeof(req));
+                assert(req.uid < 4u && "SCAN_REQ_UMAC uid must be < IWL_MAX_UMAC_SCANS (4)");
                 const auto bcn = buildBeacon(36, secureAp ? "BE200WPA2" : "BE200Lab");
                 injectAirFrame(36, bcn.data(), uint16_t(bcn.size()), 100000u);
                 ScanCompleteUmac comp{};
@@ -662,9 +695,11 @@ public:
                     if (dot11[1] & 0x40u) {
                         const auto ccmp = wrapCcmpExtIv(echo, nextApPn++, 0, true);
                         injectAirFrame(36, ccmp.data(), uint16_t(ccmp.size()), 160000u,
-                                       rx_status::secCcm | rx_status::decrypted | rx_status::micOk | rx_status::icvOk);
+                                       rx_status::secCcm | rx_status::decrypted | rx_status::micOk | rx_status::icvOk,
+                                       true, echo[0] == 0x88);
                     } else {
-                        injectAirFrame(36, echo.data(), uint16_t(echo.size()), 160000u);
+                        injectAirFrame(36, echo.data(), uint16_t(echo.size()), 160000u,
+                                       rx_status::secNone, true, echo[0] == 0x88);
                     }
                 }
             }
@@ -809,13 +844,33 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
 void testOpenStationLifecycle() {
     SimDma dma;
     SimBe200Air pci(dma);
+    class SimDrainTransfer final : public Transfer {
+        SimBe200Air &dev;
+        InterruptGate gate{};
+    public:
+        bool drainedWhileOpen = false;
+        explicit SimDrainTransfer(SimBe200Air &p) : dev(p) {}
+        bool reserve(unsigned) override { return true; }
+        DmaPage page(unsigned) const override { return {}; }
+        bool release() override { return true; }
+        void master(bool) override {}
+        bool drained() override {
+            drainedWhileOpen = dev.openState();
+            return drainedWhileOpen;
+        }
+        bool bind(int) override { return true; }
+        uint32_t interrupts() const override { return 0; }
+        InterruptGate &interruptGate() override { return gate; }
+        bool unbind() override { return true; }
+        void delayUs(unsigned) override {}
+    } xfer(pci);
     RadioState radio(makeTestRegion());
     Control core{};
     assert(core.apply(Step::Init, 1));
     Counters counters{};
     SimHost host;
     NullAuth auth;
-    Machine machine(pci, dma, radio, core, counters, host, auth);
+    Machine machine(pci, dma, radio, core, counters, host, auth, &xfer);
 
     uint64_t now = 1000000ULL;
     bootMachine(machine, pci, now);
@@ -884,14 +939,16 @@ void testOpenStationLifecycle() {
     assert(pci.scdAddCount == 2 && pci.scdRemoveCount == 2 && pci.mgmtTxCount >= 3);
     assert(pci.macRemoveCount == 0 && "MAC 0 must remain resident after disconnect");
 
-    // 5. Private Wi-Fi Address rotation removes MAC 0 and re-adds it with new MAC.
+    // 5. Private Wi-Fi Address rotation serializes MAC REMOVE then ADD with zero pending commands left.
     const MacAddress rotated{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x88}};
     assert(machine.session.localAddress(rotated));
     assert(pci.macRemoveCount == 1 && pci.macAddCount == 2);
     assert(machine.mldState().stationMac() == rotated);
+    assert(machine.cmdState().pending() == 0);
 
-    // 6. Full shutdown removes MAC 0, issues BZ SW reset, frees 100% of DMA!
+    // 6. Full shutdown removes MAC 0, drains PCIe BEFORE closing PCI, issues BZ SW reset, frees DMA!
     assert(machine.shutdown(Cause::Requested));
+    assert(xfer.drainedWhileOpen && "io->drained() must run while IOPCIDevice is still open");
     assert(!machine.mldState().hasMac() && pci.macRemoveCount == 2);
     assert(pci.swResetSeen && dma.liveCount() == 0);
 }

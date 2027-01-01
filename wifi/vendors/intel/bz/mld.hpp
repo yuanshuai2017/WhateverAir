@@ -49,6 +49,7 @@ constexpr uint32_t modify = 2;
 
 namespace txq_tid {
 constexpr uint8_t be = 0;
+constexpr uint8_t aux = 8;   // IWL_MAX_TID_COUNT (Linux mld/sta.c:1211 for AUX_STA)
 constexpr uint8_t mgmt = 15; // IWL_MGMT_TID
 } // namespace txq_tid
 
@@ -441,6 +442,8 @@ public:
 
     // Install persistent STA MAC 0 once at boot (kept alive across roams per Linux iwlmld).
     bool openStationMac(const MacAddress &mac, uint16_t &outSeq);
+    // Remove idle STA MAC 0 (disconnected only) so caller can synchronize before re-adding.
+    bool removeStationMac(uint16_t &outSeq);
     // Rotate MAC 0 (only when disconnected, e.g. Private Wi-Fi Address change).
     bool changeStationMac(const MacAddress &next, uint16_t &removeSeq, uint16_t &addSeq);
     // Prepare PHY 0 + LINK 0 + AP STA 0 for authentication/association on target channel.

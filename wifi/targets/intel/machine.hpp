@@ -143,6 +143,7 @@ class Machine final : private RadioBackend
     bool sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t reqLen,
                      void *rspOut, uint32_t rspCap, uint32_t &rspLenOut,
                      unsigned timeoutMs = 200);
+    bool waitCmdAck(uint16_t seq, unsigned timeoutMs = 200);
     bool allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool awaitingBootRsp() const;

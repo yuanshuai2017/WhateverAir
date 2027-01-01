@@ -47,6 +47,7 @@ constexpr uint32_t secCcm = 0x2u << 8;
 constexpr uint32_t decrypted = 1u << 11;
 constexpr uint32_t duplicate = 1u << 22;
 constexpr uint32_t staIdMask = 0x1f000000u;
+constexpr uint8_t mflg1MicCrcLenMask = 0xf0u; // IWL_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK (2-byte words)
 constexpr uint8_t mflg2Pad = 0x20u;
 } // namespace rx_status
 
@@ -196,6 +197,7 @@ struct DecodedRxMpdu {
     const uint8_t *frame = nullptr;
     uint16_t frameLen = 0;
     uint16_t macHdrLen = 0;
+    uint8_t padLen = 0;
     uint8_t ccmpIvLen = 0;
     uint8_t ccmpKeyId = 0;
     uint64_t ccmpPn = 0;

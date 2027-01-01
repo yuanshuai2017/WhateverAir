@@ -307,6 +307,9 @@ public:
                 memcpy(&scd, buf + sizeof(wh), sizeof(scd));
                 if (scd.operation == scd_queue_op::add) {
                     assert(scd.u.add.cbSize == encodeTfdCbSize(TxQueue::capacity));
+                    if (scd.u.add.staMask == (1u << awdl_id::auxStaId)) {
+                        assert(scd.u.add.tid == 8u && "AUX_STA TXQ must use IWL_MAX_TID_COUNT (8)");
+                    }
                     SimTxq *slot = nullptr;
                     for (auto &q : txqs) { if (!q.active) { slot = &q; break; } }
                     assert(slot != nullptr);
@@ -348,7 +351,9 @@ public:
                 AuxStaCmd aux{};
                 assert(wh.length == sizeof(aux));
                 memcpy(&aux, buf + sizeof(wh), sizeof(aux));
-                assert(aux.staId == awdl_id::auxStaId && aux.lmacId == 0u);
+                const uint8_t zeroMac[6]{};
+                assert(aux.staId == awdl_id::auxStaId && aux.lmacId == 0u &&
+                       memcmp(aux.macAddr, zeroMac, 6) == 0);
                 ++auxStaAdds;
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staRemove) {
                 RemoveStaCmd rm{};
@@ -361,10 +366,18 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::macConfig) {
                 MacConfigCmd mc{};
                 memcpy(&mc, buf + sizeof(wh), sizeof(mc));
+                if (mc.action == uint32_t(CtxtAction::Add)) {
+                    assert(mc.client.isAssoc == 0 && mc.client.assocId == 0);
+                }
+                if (mc.action == uint32_t(CtxtAction::Remove)) {
+                    assert(mc.macType == 0 && mc.filterFlags == 0);
+                }
                 if (mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Remove)) ++staMacRemoves;
                 if (mc.idAndColor == awdl_id::macId) {
-                    assert(mc.macType == mac_type::bssSta);
-                    if (mc.action == uint32_t(CtxtAction::Add)) ++awdlMacAdds;
+                    if (mc.action == uint32_t(CtxtAction::Add)) {
+                        assert(mc.macType == mac_type::bssSta);
+                        ++awdlMacAdds;
+                    }
                     if (mc.action == uint32_t(CtxtAction::Remove)) ++awdlMacRemoves;
                 }
             } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyContext) {
@@ -382,8 +395,11 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::linkConfig) {
                 LinkConfigCmd lc{};
                 memcpy(&lc, buf + sizeof(wh), sizeof(lc));
+                if (lc.action == uint32_t(CtxtAction::Add)) {
+                    assert(lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
+                }
                 if (lc.linkId == awdl_id::linkId) {
-                    if (lc.action == uint32_t(CtxtAction::Add)) {
+                    if (lc.action == uint32_t(CtxtAction::Modify) && lc.active == 1u) {
                         link3CurrentlyActive = true;
                         if (lc.phyId == 0) ++link3AddsOnPhy0;
                         else if (lc.phyId == awdl_id::ownPhyId) ++link3AddsOnPhy2;
@@ -406,6 +422,7 @@ public:
             } else if (wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac) {
                 ScanReqUmacV18 req{};
                 memcpy(&req, buf + sizeof(wh), sizeof(req));
+                assert(req.uid < 4u);
                 const auto bcn = buildBeacon(apChannel, "BE200Home");
                 injectAirFrame(apChannel, bcn.data(), uint16_t(bcn.size()));
                 ScanCompleteUmac comp{};
@@ -520,7 +537,7 @@ public:
                      reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
 
             if (dot11[0] == 0xd0) {
-                assert(q.staMask == (1u << awdl_id::auxStaId) && q.tid == txq_tid::mgmt);
+                assert(q.staMask == (1u << awdl_id::auxStaId) && q.tid == txq_tid::aux);
                 ++announcementsTx;
             } else if ((dot11[0] == 0x08 || dot11[0] == 0x88) && !(dot11[1] & 3u) &&
                        dot11.size() >= mh + 16) {

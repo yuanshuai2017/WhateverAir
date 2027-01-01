@@ -55,16 +55,19 @@ void fillAwdlAcQos(AcQos (&ac)[5]) {
 } // namespace
 
 bool AwdlController::sendMac(CtxtAction action, uint16_t &seq) {
+    // Verified against Linux mld/iface.c:251-254,453-463:
+    // - Adding a MAC context with is_assoc=1 is forbidden in BE200 FW (UMAC assert 0x2010312a).
+    // - REMOVE sends only id_and_color + action.
     MacConfigCmd req{};
     req.idAndColor = awdl_id::macId;
     req.action = uint32_t(action);
-    req.macType = mac_type::bssSta;
-    __builtin_memcpy(req.localMldAddr, localMac.bytes, 6);
-    req.filterFlags = mac_filter::acceptControlAndMgmt | mac_filter::acceptGrp |
-                      mac_filter::acceptBeacon | mac_filter::acceptBcastProbeResp;
-    req.wifiGen.heSupport = 1;
-    req.client.isAssoc = (action == CtxtAction::Remove) ? 0 : 1;
-    req.client.assocId = (action == CtxtAction::Remove) ? 0 : 1;
+    if (action != CtxtAction::Remove) {
+        req.macType = mac_type::bssSta;
+        __builtin_memcpy(req.localMldAddr, localMac.bytes, 6);
+        req.filterFlags = mac_filter::acceptControlAndMgmt | mac_filter::acceptGrp |
+                          mac_filter::acceptBeacon | mac_filter::acceptBcastProbeResp;
+        req.wifiGen.heSupport = 1;
+    }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
@@ -83,26 +86,36 @@ bool AwdlController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
-bool AwdlController::sendLink(CtxtAction action, uint32_t phyId, ChannelSpec ch, uint16_t &seq) {
+bool AwdlController::sendLink(CtxtAction action, bool active, uint32_t phyId, ChannelSpec ch, uint16_t &seq) {
+    // Verified against Linux mld/link.c:59-84,469-545: ADD creates inactive link (phyId=0xffffffff),
+    // MODIFY activates/deactivates, REMOVE carries only link_id + phyId=0xffffffff.
     LinkConfigCmd req{};
     req.action = uint32_t(action);
     req.linkId = awdl_id::linkId;
-    req.macId = awdl_id::macId;
-    req.phyId = (action == CtxtAction::Remove) ? 0xffffffffu : phyId;
-    __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
-    req.active = (action == CtxtAction::Remove) ? 0u : 1u;
-    req.modifyMask = link_modify::active;
-    if (action != CtxtAction::Remove) {
-        req.modifyMask |= link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming;
-        req.cckRates = (ch.band == 2) ? 0x0fu : 0u;
-        req.ofdmRates = 0xffu;
-        req.shortSlot = 0x10u;
-        req.qosFlags = 0x01u;
-        fillAwdlAcQos(req.ac);
-        req.bi = 100u;
-        req.dtimInterval = 1u;
-        __builtin_memcpy(req.refBssidAddr, bssid.bytes, 6);
-        __builtin_memcpy(req.ibssBssidAddr, bssid.bytes, 6);
+    if (action == CtxtAction::Remove) {
+        req.phyId = 0xffffffffu;
+    } else if (action == CtxtAction::Add) {
+        req.macId = awdl_id::macId;
+        req.phyId = 0xffffffffu;
+        __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
+    } else {
+        req.macId = awdl_id::macId;
+        req.phyId = active ? phyId : 0xffffffffu;
+        __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
+        req.active = active ? 1u : 0u;
+        req.modifyMask = link_modify::active;
+        if (active) {
+            req.modifyMask |= link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming;
+            req.cckRates = (ch.band == 2) ? 0x0fu : 0u;
+            req.ofdmRates = 0xffu;
+            req.shortSlot = 0x10u;
+            req.qosFlags = 0x01u;
+            fillAwdlAcQos(req.ac);
+            req.bi = 100u;
+            req.dtimInterval = 1u;
+            __builtin_memcpy(req.refBssidAddr, bssid.bytes, 6);
+            __builtin_memcpy(req.ibssBssidAddr, bssid.bytes, 6);
+        }
     }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
@@ -207,7 +220,7 @@ bool AwdlController::emptyPeers() const {
     return true;
 }
 
-SettingResult AwdlController::setIdentity(const MacAddress &mac, bool on) {
+SettingResult AwdlController::setIdentity(const MacAddress &mac, bool on, uint16_t *outSeq) {
     if (!mac.valid()) return {Setting::Refused};
     if (on) {
         if (macInstalled || !emptyPeers() || linkInstalled) return {Setting::Refused};
@@ -217,6 +230,7 @@ SettingResult AwdlController::setIdentity(const MacAddress &mac, bool on) {
             localMac = {};
             return {Setting::Fault};
         }
+        if (outSeq) *outSeq = seq;
         macInstalled = true;
         return {Setting::Applied, true, 0};
     }
@@ -224,6 +238,7 @@ SettingResult AwdlController::setIdentity(const MacAddress &mac, bool on) {
     if (linkInstalled && !leaveChannel()) return {Setting::Fault};
     uint16_t seq = 0;
     if (!sendMac(CtxtAction::Remove, seq)) return {Setting::Fault};
+    if (outSeq) *outSeq = seq;
     macInstalled = false;
     localMac = {};
     return {Setting::Applied, true, 0};
@@ -244,9 +259,12 @@ bool AwdlController::tune(ChannelSpec target, ChannelSpec stationHome) {
     // Switching PHY ownership or channel invalidates active peer STA 10 first.
     if (staInstalled && !clearStaAndBa()) return false;
 
-    // If PHY assignment changes (shared PHY 0 <-> own PHY 2), remove LINK 3 before re-adding on new PHY.
+    // If PHY assignment changes (shared PHY 0 <-> own PHY 2), deactivate and remove LINK 3 before re-adding.
     if (linkInstalled && activePhyId != desiredPhyId) {
-        if (!sendLink(CtxtAction::Remove, activePhyId, activeChannel, seq)) return false;
+        if (!sendLink(CtxtAction::Modify, false, activePhyId, activeChannel, seq) ||
+            !sendLink(CtxtAction::Remove, false, activePhyId, activeChannel, seq)) {
+            return false;
+        }
         linkInstalled = false;
         if (ownPhyInstalled && shareHomePhy) {
             if (!sendPhy(CtxtAction::Remove, activeChannel, seq)) return false;
@@ -263,10 +281,12 @@ bool AwdlController::tune(ChannelSpec target, ChannelSpec stationHome) {
         }
     }
 
-    const CtxtAction linkAct = linkInstalled ? CtxtAction::Modify : CtxtAction::Add;
-    if (!sendLink(linkAct, desiredPhyId, target, seq)) return false;
+    if (!linkInstalled) {
+        if (!sendLink(CtxtAction::Add, false, desiredPhyId, target, seq)) return false;
+        linkInstalled = true;
+    }
+    if (!sendLink(CtxtAction::Modify, true, desiredPhyId, target, seq)) return false;
 
-    linkInstalled = true;
     activePhyId = desiredPhyId;
     activeChannel = target;
     return true;
@@ -276,7 +296,10 @@ bool AwdlController::leaveChannel() {
     if (!clearStaAndBa()) return false;
     uint16_t seq = 0;
     if (linkInstalled) {
-        if (!sendLink(CtxtAction::Remove, activePhyId, activeChannel, seq)) return false;
+        if (!sendLink(CtxtAction::Modify, false, activePhyId, activeChannel, seq) ||
+            !sendLink(CtxtAction::Remove, false, activePhyId, activeChannel, seq)) {
+            return false;
+        }
         linkInstalled = false;
     }
     if (ownPhyInstalled) {

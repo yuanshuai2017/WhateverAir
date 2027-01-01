@@ -17,7 +17,9 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
 
     __builtin_memset(&reqBuf, 0, sizeof(reqBuf));
     auto &req = reqBuf;
-    const uint32_t uid = nextUid ? nextUid : 1u;
+    // Verified against Linux fw/api/scan.h:448 (IWL_MAX_UMAC_SCANS = 4) & mld/scan.c:329,1250:
+    // uid is a fixed slot index in [0..3], always 0 for a single active scan.
+    constexpr uint32_t uid = 0u;
     req.uid = uid;
     // Verified against Linux mld/scan.c:307-315,548: regular scans use IWL_SCAN_PRIORITY_EXT_6.
     req.oocPriority = 6u;
@@ -54,6 +56,7 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
         cfg.iterInterval = 0;
     }
     if (chCount == 0) return Submission::Refused;
+    req.scanParams.channelParams.flags = scan_chan_flags::enableChanOrder;
     req.scanParams.channelParams.count = uint8_t(chCount);
 
     // General scan parameters (v11).
@@ -94,7 +97,6 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
 
     activeOwner = ownerId;
     activeUid = uid;
-    nextUid = (uid == UINT32_MAX) ? 1u : (uid + 1u);
     running = true;
     cancelling = false;
     return Submission::Accepted;

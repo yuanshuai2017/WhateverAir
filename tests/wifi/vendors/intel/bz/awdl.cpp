@@ -179,15 +179,16 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     MacConfigCmd mc{};
     memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
     assert(mc.idAndColor == awdl_id::macId && mc.action == uint32_t(CtxtAction::Add) &&
-           mc.macType == mac_type::bssSta && memcmp(mc.localMldAddr, awdlMac.bytes, 6) == 0);
+           mc.macType == mac_type::bssSta && memcmp(mc.localMldAddr, awdlMac.bytes, 6) == 0 &&
+           mc.client.isAssoc == 0 && mc.client.assocId == 0);
     // Duplicate enable refused.
     assert(awdl.setIdentity(awdlMac, true).state == Setting::Refused);
     ackAll(ring, pci.cmds);
 
-    // 2. Tune cross-channel MCC (station on ch 36, AWDL on ch 149 80 MHz) -> allocates PHY 2 + LINK 3!
+    // 2. Tune cross-channel MCC (station on ch 36, AWDL on ch 149 80 MHz) -> PHY 2 + LINK 3 ADD(inactive) + MODIFY(active)!
     assert(awdl.tune(ch149, ch36));
     assert(awdl.hasLink() && awdl.usesOwnPhy() && awdl.phyId() == awdl_id::ownPhyId && awdl.channel() == ch149);
-    assert(pci.cmds.size() == 2);
+    assert(pci.cmds.size() == 3);
     PhyContextCmd pc{};
     assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
@@ -198,6 +199,9 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     LinkConfigCmd lc{};
     memcpy(&lc, pci.cmds[1].body.data(), sizeof(lc));
     assert(lc.action == uint32_t(CtxtAction::Add) && lc.linkId == awdl_id::linkId &&
+           lc.macId == awdl_id::macId && lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
+    memcpy(&lc, pci.cmds[2].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify) && lc.linkId == awdl_id::linkId &&
            lc.macId == awdl_id::macId && lc.phyId == awdl_id::ownPhyId && lc.active == 1);
     ackAll(ring, pci.cmds);
 
@@ -282,20 +286,29 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(pci.cmds.size() == 1 && pci.cmds[0].cmd == mld_cmd::staRemove);
     ackAll(ring, pci.cmds);
 
-    // 8. Leave channel removes LINK 3 and PHY 2 while keeping MAC 2 resident.
+    // 8. Leave channel deactivates then removes LINK 3 and removes PHY 2 while keeping MAC 2 resident.
     assert(awdl.leaveChannel());
     assert(!awdl.hasLink() && !awdl.usesOwnPhy() && awdl.hasIdentity());
-    assert(pci.cmds.size() == 2);
-    assert(pci.cmds[0].cmd == mld_cmd::linkConfig && pci.cmds[1].cmd == mld_cmd::phyContext);
+    assert(pci.cmds.size() == 3);
+    assert(pci.cmds[0].cmd == mld_cmd::linkConfig && pci.cmds[1].cmd == mld_cmd::linkConfig &&
+           pci.cmds[2].cmd == mld_cmd::phyContext);
+    memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify) && lc.active == 0);
+    memcpy(&lc, pci.cmds[1].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Remove) && lc.phyId == 0xffffffffu);
     ackAll(ring, pci.cmds);
 
     // 9. Same-channel home sharing (station on ch 149 80 MHz, AWDL on ch 149 80 MHz):
     //    MUST bind LINK 3 directly to Station PHY 0 with ZERO PHY 2 allocation!
     assert(awdl.tune(ch149, ch149));
     assert(awdl.hasLink() && !awdl.usesOwnPhy() && awdl.phyId() == 0);
-    assert(pci.cmds.size() == 1 && pci.cmds[0].cmd == mld_cmd::linkConfig);
+    assert(pci.cmds.size() == 2 && pci.cmds[0].cmd == mld_cmd::linkConfig &&
+           pci.cmds[1].cmd == mld_cmd::linkConfig);
     memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
-    assert(lc.phyId == 0 && lc.linkId == awdl_id::linkId && lc.macId == awdl_id::macId);
+    assert(lc.action == uint32_t(CtxtAction::Add) && lc.phyId == 0xffffffffu && lc.active == 0);
+    memcpy(&lc, pci.cmds[1].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify) && lc.phyId == 0 && lc.active == 1 &&
+           lc.linkId == awdl_id::linkId && lc.macId == awdl_id::macId);
     ackAll(ring, pci.cmds);
 
     // 10. Transition from shared PHY 0 (ch 149) to cross-band 2.4 GHz ch 6 creates PHY 2 (LMAC 0)!
@@ -312,9 +325,13 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(sawPhy24);
     ackAll(ring, pci.cmds);
 
-    // 11. Close removes LINK 3 -> PHY 2 -> MAC 2 cleanly, zero DMA leaks.
+    // 11. Close removes LINK 3 -> PHY 2 -> MAC 2 cleanly (MAC REMOVE zeroes macType/filterFlags), zero DMA leaks.
     assert(awdl.close());
     assert(!awdl.hasIdentity() && !awdl.hasLink() && !awdl.usesOwnPhy() && !awdl.hasActiveSta());
+    assert(!pci.cmds.empty() && pci.cmds.back().cmd == mld_cmd::macConfig);
+    memcpy(&mc, pci.cmds.back().body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Remove) && mc.idAndColor == awdl_id::macId &&
+           mc.macType == 0 && mc.filterFlags == 0);
     ackAll(ring, pci.cmds);
     ring.reset();
     assert(dma.liveCount() == 0);

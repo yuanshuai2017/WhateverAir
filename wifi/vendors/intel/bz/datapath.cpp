@@ -48,12 +48,23 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
         return false;
     }
 
-    const uint32_t pad = (desc.macFlags2 & rx_status::mflg2Pad) ? 2u : 0u;
-    const uint32_t frameOffset = uint32_t(sizeof(RxMpduDescV3)) + pad;
-    if (desc.mpduLen < 10u || frameOffset > payloadLen ||
-        uint32_t(desc.mpduLen) > payloadLen - frameOffset) {
+    // Verified against Linux mld/rx.c:2229-2271,2741 & fw/api/rx.h:175-189:
+    // - 802.11 MAC header ALWAYS begins immediately after RxMpduDescV3.
+    // - When MFLG2_PAD is set, hardware inserts 2 pad bytes AFTER hdr + crypto IV (included in mpduLen).
+    // - RADA leaves trailing FCS/MIC on management frames; length is in macFlags1[7:4] * 2 bytes.
+    const uint32_t rawLen = desc.mpduLen;
+    if (rawLen < 10u || rawLen > payloadLen - uint32_t(sizeof(RxMpduDescV3))) {
         return false;
     }
+    const uint8_t padLen = (desc.macFlags2 & rx_status::mflg2Pad) ? 2u : 0u;
+    const uint8_t micCrcLen = uint8_t((desc.macFlags1 & rx_status::mflg1MicCrcLenMask) >> 3);
+    uint32_t effLen = rawLen;
+    if (padLen) {
+        if (effLen < padLen) return false;
+        effLen -= padLen;
+    }
+    if (effLen > micCrcLen) effLen -= micCrcLen;
+    if (effLen < 10u) return false;
 
     const uint8_t rawBand = (desc.macPhyBand >> 6) & 3u;
     if (rawBand == 0u) out.band = 5;
@@ -61,8 +72,9 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
     else if (rawBand == 2u) out.band = 6;
     else return false;
 
-    out.frame = payload + frameOffset;
-    out.frameLen = desc.mpduLen;
+    out.frame = payload + sizeof(RxMpduDescV3);
+    out.frameLen = uint16_t(effLen);
+    out.padLen = padLen;
     out.macHdrLen = dot11HeaderLen(out.frame, out.frameLen);
     out.channel = desc.channel;
     out.signalDbm = decodeRssi(desc.energyA, desc.energyB);
@@ -96,6 +108,11 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
         }
     } else if (secType != rx_status::secNone) {
         out.cipherRejected = true;
+    }
+
+    if (out.padLen && (out.macHdrLen == 0 ||
+                       uint32_t(out.macHdrLen) + uint32_t(out.ccmpIvLen) > out.frameLen)) {
+        return false;
     }
 
     const uint32_t mod = desc.rateNFlags & rate_v2::modTypeMask;

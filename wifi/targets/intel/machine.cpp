@@ -141,6 +141,29 @@ bool Machine::sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t req
     return false;
 }
 
+bool Machine::waitCmdAck(uint16_t seq, unsigned timeoutMs) {
+    if (faulted || syncCmdWaiting || !rxRestocked) return false;
+    syncCmdWaiting = true;
+    syncCmdDone = false;
+    syncCmdSeq = seq;
+    syncRspLen = 0;
+
+    for (unsigned attempt = 0; attempt <= timeoutMs; ++attempt) {
+        if (!poll(polledUs)) {
+            syncCmdWaiting = false;
+            return false;
+        }
+        if (syncCmdDone) {
+            const bool ok = (syncRspLen < sizeof(uint32_t)) || (lastCmdStatus == 0);
+            syncCmdWaiting = false;
+            return ok;
+        }
+        if (attempt < timeoutMs) pci.sleepMs(1);
+    }
+    syncCmdWaiting = false;
+    return false;
+}
+
 bool Machine::allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid) {
     if (q.isActive()) return true;
     bz::ScdQueueCfgCmd cmd{};
@@ -317,7 +340,8 @@ bool Machine::subscribe(Signal signal) {
 
 void Machine::handleRx(const bz::RxMessage &msg) {
     if (faulted) return;
-    if (!ready) {
+    if (!(msg.notification && msg.groupId == bz::cmdGroupLegacy &&
+          msg.cmd == bz::data_cmd::rxMpduCmd)) {
         lastRxCmd = (uint32_t(msg.groupId) << 24) | (uint32_t(msg.cmd) << 16) | msg.sequence;
     }
 
@@ -326,6 +350,10 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             msg.payloadLen < sizeof(syncRspBuf) ? msg.payloadLen : uint32_t(sizeof(syncRspBuf));
         if (msg.payload && copyLen) __builtin_memcpy(syncRspBuf, msg.payload, copyLen);
         syncRspLen = msg.payloadLen;
+        lastCmdStatus = 0;
+        if (msg.payload && msg.payloadLen >= sizeof(uint32_t)) {
+            __builtin_memcpy(&lastCmdStatus, msg.payload, sizeof(lastCmdStatus));
+        }
         syncCmdDone = true;
         cmdRing.acknowledge(msg.sequence);
         return;
@@ -483,22 +511,27 @@ void Machine::handleRx(const bz::RxMessage &msg) {
 
         const uint8_t *framePtr = decoded.frame;
         unsigned frameLen = decoded.frameLen;
-        if (decoded.ccmpDecrypted) {
-            // Strip the 8-byte CCMP ExtIV retained by BE200 hardware so shared wa_wifi_read sees
-            // MAC header immediately followed by LLC/SNAP + plaintext body.
-            const unsigned bodyOff = unsigned(decoded.macHdrLen) + unsigned(decoded.ccmpIvLen);
-            if (bodyOff > decoded.frameLen ||
-                decoded.frameLen - decoded.ccmpIvLen > sizeof(rxPlainBuf)) {
+        if (decoded.ccmpDecrypted || decoded.padLen) {
+            // Strip hardware-retained 8-byte CCMP ExtIV and/or 2-byte post-header DWORD pad
+            // (Linux mld/rx.c:2262-2271) so shared wa_wifi_read sees MAC header + contiguous body.
+            const unsigned hdrAndIv = unsigned(decoded.macHdrLen) + unsigned(decoded.ccmpIvLen);
+            if (decoded.macHdrLen == 0 || hdrAndIv > decoded.frameLen) {
                 ++session.ignored;
                 return;
             }
+            const unsigned outLen = unsigned(decoded.frameLen) - unsigned(decoded.ccmpIvLen);
+            if (outLen > sizeof(rxPlainBuf)) {
+                ++session.ignored;
+                return;
+            }
+            const unsigned srcBodyOff = hdrAndIv + unsigned(decoded.padLen);
+            const unsigned bodyLen = outLen - unsigned(decoded.macHdrLen);
             __builtin_memcpy(rxPlainBuf, decoded.frame, decoded.macHdrLen);
-            const unsigned bodyLen = decoded.frameLen - bodyOff;
             if (bodyLen) {
-                __builtin_memcpy(rxPlainBuf + decoded.macHdrLen, decoded.frame + bodyOff, bodyLen);
+                __builtin_memcpy(rxPlainBuf + decoded.macHdrLen, decoded.frame + srcBodyOff, bodyLen);
             }
             framePtr = rxPlainBuf;
-            frameLen = decoded.frameLen - decoded.ccmpIvLen;
+            frameLen = outLen;
         }
 
         Reception rx{framePtr, frameLen, {decoded.band, decoded.channel}, decoded.signalDbm,
@@ -515,6 +548,10 @@ void Machine::handleRx(const bz::RxMessage &msg) {
     }
 
     if (!msg.notification) {
+        lastCmdStatus = 0;
+        if (msg.payload && msg.payloadLen >= sizeof(uint32_t)) {
+            __builtin_memcpy(&lastCmdStatus, msg.payload, sizeof(lastCmdStatus));
+        }
         cmdRing.acknowledge(msg.sequence);
     }
 }
@@ -590,7 +627,15 @@ bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) 
     if (!(mld.stationMac() == previous)) return false;
     uint16_t rmSeq = 0;
     uint16_t addSeq = 0;
-    return mld.changeStationMac(next, rmSeq, addSeq);
+    if (!mld.removeStationMac(rmSeq) || !waitCmdAck(rmSeq)) {
+        faulted = true;
+        return false;
+    }
+    if (!mld.openStationMac(next, addSeq) || !waitCmdAck(addSeq)) {
+        faulted = true;
+        return false;
+    }
+    return true;
 }
 
 void Machine::captureFwError() {
@@ -760,19 +805,20 @@ bool Machine::leaveAwdlChannel() {
     return awdl.leaveChannel() && qOk;
 }
 
-bool Machine::installAuxSta(const MacAddress &local) {
+bool Machine::installAuxSta(const MacAddress &) {
     if (auxStaInstalled) return true;
+    // Verified against Linux mld/sta.c:1072-1082,1207-1212: AUX_STA_CMD sets only sta_id and
+    // lmac_id=0 (zeroed mac_addr), and its TVQM TXQ uses tid = IWL_MAX_TID_COUNT (8).
     bz::AuxStaCmd aux{};
     aux.staId = bz::awdl_id::auxStaId;
     aux.lmacId = 0u;
-    __builtin_memcpy(aux.macAddr, local.bytes, 6);
     uint32_t rspLen = 0;
     if (!sendSyncCmd(bz::mld_cmd::grpMacConf, bz::mld_cmd::auxSta,
                      &aux, sizeof(aux), nullptr, 0, rspLen)) {
         return false;
     }
     auxStaInstalled = true;
-    if (!allocFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::mgmt)) {
+    if (!allocFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::aux)) {
         removeAuxSta();
         return false;
     }
@@ -781,7 +827,7 @@ bool Machine::installAuxSta(const MacAddress &local) {
 
 bool Machine::removeAuxSta() {
     const bool qOk =
-        freeFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::mgmt);
+        freeFwTxQueue(directAuxQueue, 1u << bz::awdl_id::auxStaId, bz::txq_tid::aux);
     if (!auxStaInstalled) return qOk;
     bz::RemoveStaCmd rm{bz::awdl_id::auxStaId};
     uint32_t rspLen = 0;
@@ -802,10 +848,14 @@ SettingResult Machine::identity(const MacAddress &local, bool on) {
         return {Setting::Refused};
     }
     if (on) {
-        const SettingResult res = awdl.setIdentity(local, true);
+        uint16_t macSeq = 0;
+        const SettingResult res = awdl.setIdentity(local, true, &macSeq);
         if (res.state != Setting::Applied) return res;
-        if (!installAuxSta(local)) {
-            awdl.setIdentity(local, false);
+        if (!waitCmdAck(macSeq) || !installAuxSta(local)) {
+            uint16_t rmSeq = 0;
+            if (!faulted && awdl.setIdentity(local, false, &rmSeq).state == Setting::Applied) {
+                waitCmdAck(rmSeq);
+            }
             return {Setting::Fault};
         }
         return res;
@@ -813,7 +863,10 @@ SettingResult Machine::identity(const MacAddress &local, bool on) {
     if (!directAuxQueue.empty() || !directTxQueue.empty()) return {Setting::Refused};
     if (awdl.hasLink() && !leaveAwdlChannel()) return {Setting::Fault};
     if (!removeAuxSta()) return {Setting::Fault};
-    return awdl.setIdentity(local, false);
+    uint16_t rmSeq = 0;
+    const SettingResult res = awdl.setIdentity(local, false, &rmSeq);
+    if (res.state == Setting::Applied && !waitCmdAck(rmSeq)) return {Setting::Fault};
+    return res;
 }
 
 Submission Machine::begin(const VisitRequest &request) {
@@ -1035,13 +1088,16 @@ bool Machine::shutdown(Cause reason) {
         closed = mld.closeStationMac() && closed;
     }
     pnvm.reset();
-    const bool stopped = boot.stop();
+    // Quiesce hardware and verify PCIe Transactions Pending == 0 BEFORE closing IOPCIDevice
+    // and freeing DMA (DmaTransfer::drained() requires an open IOPCIDevice).
+    const bool quiesced = boot.quiesce();
     bool dmaDrained = true;
     if (io && masterEnabled) {
         io->master(false);
         masterEnabled = false;
         dmaDrained = io->drained();
     }
+    const bool stopped = quiesced && boot.release();
 #ifdef WA_AWDL
     directTxQueue.reset();
     directAuxQueue.reset();

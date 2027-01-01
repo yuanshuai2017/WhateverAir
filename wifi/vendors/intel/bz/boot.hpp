@@ -124,6 +124,8 @@ public:
 
     BootStatus start(const BootImages &images, const RingAddrs &rings, bool useMsix = false);
     BootStatus completeAlive(const uint8_t *payload, unsigned len);
+    bool quiesce();
+    bool release();
     bool stop();
 
     const BootState &info() const { return state; }

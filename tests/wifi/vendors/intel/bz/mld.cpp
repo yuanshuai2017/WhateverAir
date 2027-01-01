@@ -180,8 +180,8 @@ void testStationLifecycleAndPersistentMac0() {
     ap.capability = 0x400; // shortSlot
     assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
     assert(mld.hasLink() && !mld.isAssociated());
-    // Expect PHY_CONTEXT(ADD, wire grpLong=1 per iwl-trans.c:361, lmacId=0), LINK_CONFIG(ADD), STA_CONFIG(ADD).
-    assert(pci.cmds.size() == 3);
+    // Expect PHY_CONTEXT(ADD), LINK_CONFIG(ADD inactive, phyId=0xffffffff), LINK_CONFIG(MODIFY active, phyId=0), STA_CONFIG(ADD).
+    assert(pci.cmds.size() == 4);
     assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
     {
@@ -192,8 +192,21 @@ void testStationLifecycleAndPersistentMac0() {
     }
     assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig &&
            pci.cmds[1].version == mld_cmd::wireVersion);
-    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::staConfig &&
+    {
+        LinkConfigCmd lcAdd{};
+        memcpy(&lcAdd, pci.cmds[1].body.data(), sizeof(lcAdd));
+        assert(lcAdd.action == uint32_t(CtxtAction::Add) && lcAdd.phyId == 0xffffffffu &&
+               lcAdd.active == 0 && lcAdd.modifyMask == 0);
+    }
+    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::linkConfig &&
            pci.cmds[2].version == mld_cmd::wireVersion);
+    {
+        LinkConfigCmd lcMod{};
+        memcpy(&lcMod, pci.cmds[2].body.data(), sizeof(lcMod));
+        assert(lcMod.action == uint32_t(CtxtAction::Modify) && lcMod.phyId == 0u && lcMod.active == 1u);
+    }
+    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::staConfig &&
+           pci.cmds[3].version == mld_cmd::wireVersion);
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
     // 3. Bind after association: widen to HE80 (ch 149 center 155), AID=7, WMM active.
@@ -255,6 +268,8 @@ void testStationLifecycleAndPersistentMac0() {
     bool sawMacRemove = false;
     bool sawMacDeassoc = false;
     bool sawStaRemove = false;
+    bool sawLinkDeactivate = false;
+    bool sawLinkRemove = false;
     for (const auto &c : pci.cmds) {
         assert(ring.acknowledge(c.seq));
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::macConfig) {
@@ -263,12 +278,20 @@ void testStationLifecycleAndPersistentMac0() {
             if (mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 0 && mc.client.assocId == 0)
                 sawMacDeassoc = true;
         }
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::linkConfig) {
+            memcpy(&lc, c.body.data(), sizeof(lc));
+            if (lc.action == uint32_t(CtxtAction::Modify) && lc.active == 0) sawLinkDeactivate = true;
+            if (lc.action == uint32_t(CtxtAction::Remove) && lc.phyId == 0xffffffffu) {
+                assert(sawLinkDeactivate && "LINK_CONFIG must deactivate before REMOVE");
+                sawLinkRemove = true;
+            }
+        }
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staRemove) sawStaRemove = true;
     }
     assert(!sawMacRemove && "MAC 0 must stay resident across roams/disconnects");
-    assert(sawMacDeassoc && sawStaRemove);
+    assert(sawMacDeassoc && sawStaRemove && sawLinkDeactivate && sawLinkRemove);
 
-    // 6. Private Wi-Fi Address rotation removes MAC 0 and re-adds it with new MAC.
+    // 6. Private Wi-Fi Address rotation removes MAC 0 (zeroed Remove cmd) and re-adds it with new MAC.
     pci.cmds.clear();
     const wa::MacAddress mac2{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x02}};
     uint16_t rmSeq = 0, addSeq = 0;
@@ -276,7 +299,7 @@ void testStationLifecycleAndPersistentMac0() {
     assert(ring.acknowledge(rmSeq) && ring.acknowledge(addSeq));
     assert(pci.cmds.size() == 2);
     memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
-    assert(mc.action == uint32_t(CtxtAction::Remove));
+    assert(mc.action == uint32_t(CtxtAction::Remove) && mc.macType == 0 && mc.filterFlags == 0);
     memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
     assert(mc.action == uint32_t(CtxtAction::Add) && memcmp(mc.localMldAddr, mac2.bytes, 6) == 0);
 

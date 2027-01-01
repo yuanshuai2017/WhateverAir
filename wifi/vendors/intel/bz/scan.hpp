@@ -37,6 +37,10 @@ constexpr uint16_t multiSsid = 1u << 10;
 constexpr uint16_t forcePassive = 1u << 11;
 } // namespace scan_flags_v2
 
+namespace scan_chan_flags {
+constexpr uint8_t enableChanOrder = 1u << 5; // IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER
+} // namespace scan_chan_flags
+
 constexpr unsigned scanMaxChansV4 = 68;
 constexpr unsigned scanProbeOptionMax = 20;
 constexpr unsigned scanShortSsidMax = 8;
@@ -164,7 +168,6 @@ class UmacScanner {
     ScanReqUmacV18 reqBuf{};
     uint64_t activeOwner = 0;
     uint32_t activeUid = 0;
-    uint32_t nextUid = 1;
     bool running = false;
     bool cancelling = false;
 
