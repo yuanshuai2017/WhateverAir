@@ -78,6 +78,9 @@ class SimBe200TransportPci final : public wa::Pci {
 public:
     uint32_t lastPrphWaddr = 0;
     uint32_t lastPrphWdat = 0;
+    uint32_t lastPrphRaddr = 0;
+    uint32_t prphReadVal = 0x13572468u;
+    bool requireMacAwakeForPrph = false;
     uint32_t lastTxWrptr = 0;
     uint32_t lastRxWrptr = 0;
     unsigned txDoorbells = 0;
@@ -114,6 +117,13 @@ public:
 
     bool read32(uint32_t offset, uint32_t &value) override {
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
+        if (offset == csr::hbusTargPrphRdat) {
+            if (requireMacAwakeForPrph && (regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) {
+                return false;
+            }
+            value = prphReadVal;
+            return true;
+        }
         if (offset == csr::hbusTargMemRdat) {
             if ((regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) return false;
             value = 0;
@@ -138,9 +148,20 @@ public:
             value |= csr::gpHwRfKillSw;
         } else if (offset == csr::hbusTargMemRaddr) {
             sramReadAddr = value;
+        } else if (offset == csr::hbusTargPrphRaddr) {
+            if (requireMacAwakeForPrph && (regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) {
+                return false;
+            }
+            lastPrphRaddr = value;
         } else if (offset == csr::hbusTargPrphWaddr) {
+            if (requireMacAwakeForPrph && (regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) {
+                return false;
+            }
             lastPrphWaddr = value;
         } else if (offset == csr::hbusTargPrphWdat) {
+            if (requireMacAwakeForPrph && (regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) {
+                return false;
+            }
             lastPrphWdat = value;
             const uint32_t expectedAddr =
                 ((csr::uregDoorbellToIsr6 + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
@@ -160,6 +181,12 @@ public:
         regs[offset / 4] = value;
         return true;
     }
+
+    void forceMacSleep() {
+        regs[csr::gpCntrl / 4] &= ~(csr::gpMacStatus | csr::gpBzMacAccessReq);
+    }
+
+    uint32_t gpCntrl() const { return regs[csr::gpCntrl / 4]; }
 
     uint64_t reg64(uint32_t offset) const {
         return uint64_t(regs[offset / 4]) | (uint64_t(regs[(offset + 4) / 4]) << 32);
@@ -289,6 +316,20 @@ void testFullPhase1Pipeline() {
     assert(!readSram32(pci, 0x00254ae2u, sramBuf, 4));
     assert(!readSram32(pci, 0x00254ae0u, nullptr, 4));
     assert(!readSram32(pci, 0x00254ae0u, sramBuf, 0));
+
+    // Verify writeUmacPrph / readUmacPrph grab NIC access when MAC is asleep and release after.
+    pci.requireMacAwakeForPrph = true;
+    pci.forceMacSleep();
+    assert((pci.gpCntrl() & csr::gpMacStatus) == 0);
+    assert(writeUmacPrph(pci, csr::uregChick, csr::uregChickMsixEnable) &&
+           "writeUmacPrph must grab gpBzMacAccessReq when MAC is asleep");
+    assert((pci.gpCntrl() & csr::gpBzMacAccessReq) == 0 &&
+           "writeUmacPrph must release gpBzMacAccessReq after grabbing");
+    uint32_t prphVal = 0;
+    assert(readUmacPrph(pci, csr::uregChick, prphVal) && prphVal == pci.prphReadVal &&
+           "readUmacPrph must grab gpBzMacAccessReq when MAC is asleep");
+    assert((pci.gpCntrl() & csr::gpBzMacAccessReq) == 0);
+    pci.requireMacAwakeForPrph = false;
 
     // 2. Stage and kick fragmented 2-chunk PNVM (matching c110 IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG),
     //    verify PrphScratch.pnvmCfg points to PrphScratchMemDescAddrArray + UMAC PRPH doorbell.
@@ -455,6 +496,84 @@ void testFullPhase1Pipeline() {
     assert(contigMem && memcmp(contigMem, pnvm0, sizeof(pnvm0)) == 0);
     assert(memcmp(contigMem + sizeof(pnvm0), pnvm1, sizeof(pnvm1)) == 0);
     pnvm.reset();
+
+    // 4. RxRing::poll supports canContinue early pause (preserving unread descriptors + hasPending)
+    //    and recycles multi-RB fragmented completions + FH_RSCSR_FRAME_INVALID markers cleanly.
+    {
+        uint32_t hwUsed2 = hwUsed, hwFree2 = hwFree;
+        uint8_t dummyBody[4]{0x11, 0x22, 0x33, 0x44};
+        for (int k = 0; k < 3; ++k) {
+            hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed2, hwFree2,
+                             cmdGroupLegacy, 0xc1u, 0, seqRxNotificationBit,
+                             dummyBody, sizeof(dummyBody));
+        }
+        struct PauseCtx {
+            std::vector<CapturedMsg> msgs;
+            unsigned limit = 1;
+        } pctx{};
+        auto pauseCb = [](void *c, const RxMessage &m) {
+            auto *ctx = static_cast<PauseCtx *>(c);
+            CapturedMsg cap{m.groupId, m.cmd, m.version, m.sequence, m.notification, m.wide, {}};
+            if (m.payload && m.payloadLen) cap.payload.assign(m.payload, m.payload + m.payloadLen);
+            ctx->msgs.push_back(std::move(cap));
+        };
+        auto canCont = [](void *c) -> bool {
+            auto *ctx = static_cast<PauseCtx *>(c);
+            return ctx->msgs.size() < ctx->limit;
+        };
+        assert(rxRing.poll(pci, pauseCb, &pctx, canCont) == 1);
+        assert(pctx.msgs.size() == 1 && rxRing.hasPending());
+        // Repeated poll while still blocked must return 0 without popping/dropping the next RB.
+        assert(rxRing.poll(pci, pauseCb, &pctx, canCont) == 0);
+        assert(pctx.msgs.size() == 1 && rxRing.hasPending());
+        pctx.limit = 10;
+        assert(rxRing.poll(pci, pauseCb, &pctx, canCont) == 2);
+        assert(pctx.msgs.size() == 3 && !rxRing.hasPending());
+
+        // Inject 2-RB fragmented completion (e.g. >4 KiB A-MSDU): incomplete first half must wait,
+        // and once final unfragmented RB lands, both RBs recycle cleanly without returning -1!
+        const uint32_t mask = rxRing.size() - 1u;
+        auto *freeBase = dma.lookupMut(rxRing.freeBdDma(), rxRing.size() * sizeof(RxTransferDesc));
+        auto *usedBase = dma.lookupMut(rxRing.usedBdDma(), rxRing.size() * sizeof(RxCompletionDescBz));
+        auto *rbSt = dma.lookupMut(rxRing.rbStatusDma(), 4096);
+        RxTransferDesc bd0{}, bd1{};
+        memcpy(&bd0, freeBase + hwFree2 * sizeof(RxTransferDesc), sizeof(bd0));
+        hwFree2 = (hwFree2 + 1u) & mask;
+        memcpy(&bd1, freeBase + hwFree2 * sizeof(RxTransferDesc), sizeof(bd1));
+        hwFree2 = (hwFree2 + 1u) & mask;
+
+        RxCompletionDescBz frag0{bd0.rbid, rxCdFlagFragmented, 0};
+        memcpy(usedBase + hwUsed2 * sizeof(RxCompletionDescBz), &frag0, sizeof(frag0));
+        hwUsed2 = (hwUsed2 + 1u) & mask;
+        uint16_t closed1 = uint16_t(hwUsed2);
+        memcpy(rbSt, &closed1, sizeof(closed1));
+        // Only first fragment closed -> must return 0 (wait) and keep hasPending()==true.
+        assert(rxRing.poll(pci, pauseCb, &pctx) == 0 && rxRing.hasPending());
+
+        RxCompletionDescBz frag1{bd1.rbid, 0, 0};
+        memcpy(usedBase + hwUsed2 * sizeof(RxCompletionDescBz), &frag1, sizeof(frag1));
+        hwUsed2 = (hwUsed2 + 1u) & mask;
+        uint16_t closed2 = uint16_t(hwUsed2);
+        memcpy(rbSt, &closed2, sizeof(closed2));
+        // Both fragments closed -> recycles both RBs cleanly with rc == 0 and !hasPending().
+        assert(rxRing.poll(pci, pauseCb, &pctx) == 0 && !rxRing.hasPending());
+
+        // Single-RB FH_RSCSR_FRAME_INVALID marker also recycles cleanly without faulting.
+        RxTransferDesc bdInv{};
+        memcpy(&bdInv, freeBase + hwFree2 * sizeof(RxTransferDesc), sizeof(bdInv));
+        hwFree2 = (hwFree2 + 1u) & mask;
+        uint32_t invWord = rxFrameInvalid;
+        memcpy(dma.lookupMut(bdInv.addr, 4), &invWord, sizeof(invWord));
+        RxCompletionDescBz invCd{bdInv.rbid, 0, 0};
+        memcpy(usedBase + hwUsed2 * sizeof(RxCompletionDescBz), &invCd, sizeof(invCd));
+        hwUsed2 = (hwUsed2 + 1u) & mask;
+        uint16_t closed3 = uint16_t(hwUsed2);
+        memcpy(rbSt, &closed3, sizeof(closed3));
+        assert(rxRing.poll(pci, pauseCb, &pctx) == 0 && !rxRing.hasPending());
+        hwUsed = hwUsed2;
+        hwFree = hwFree2;
+    }
+
     assert(boot.stop());
     rxRing.reset();
     cmdRing.reset();

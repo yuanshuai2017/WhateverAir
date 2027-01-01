@@ -62,6 +62,7 @@ class Board {
     Control control{};
     Counters ids{};
     ParsedUcodeStorage ucode{};
+    FwErrorSnapshot lastFaultFwErr{};
     alignas(Machine) uint8_t memory[sizeof(Machine)]{};
     Machine *current = nullptr;
     void snapshot(const Machine &);

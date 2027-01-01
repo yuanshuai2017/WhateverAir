@@ -45,6 +45,7 @@ constexpr uint32_t msixFhIntCausesAd = msixBase + 0x800;
 constexpr uint32_t msixFhIntMaskAd = msixBase + 0x804;
 constexpr uint32_t msixHwIntCausesAd = msixBase + 0x808;
 constexpr uint32_t msixHwIntMaskAd = msixBase + 0x80c;
+constexpr uint32_t msixAutomaskStAd = msixBase + 0x810;
 constexpr uint32_t msixRxIvarAdReg = msixBase + 0x880;
 constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
 

@@ -238,6 +238,7 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings, bool us
         ok = ok &&
              pci.write32(csr::msixHwIntCausesAd, 0xffffffffu) &&
              pci.write32(csr::msixFhIntCausesAd, 0xffffffffu) &&
+             pci.write32(csr::msixAutomaskStAd, 0xffffffffu) &&
              pci.write32(csr::msixHwIntMaskAd, ~csr::msixHwAliveBit) &&
              pci.write32(csr::msixFhIntMaskAd, ~csr::msixFhInitMask);
         if (!ok) return fail(BootStatus::IoFailed);

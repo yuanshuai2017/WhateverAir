@@ -2,6 +2,7 @@
 
 #include "bridge/clock.hpp"
 #include "bridge/port.hpp"
+#include "bridge/rate.hpp"
 #include "bridge/wifi.hpp"
 #include "transport.hpp"
 #include <stdint.h>
@@ -9,9 +10,11 @@
 namespace wa::intel::bz {
 
 namespace data_cmd {
-constexpr uint8_t txCmd = 0x1c;          // grpLegacy, cmd_ver 12, notif_ver 9
-constexpr uint8_t rxMpduCmd = 0xc1;      // grpLegacy RX notification (REPLY_RX_MPDU_CMD)
-constexpr uint8_t baNotifCmd = 0xc5;     // grpLegacy RX notification
+constexpr uint8_t txCmd = 0x1c;           // grpLegacy, cmd_ver 12, notif_ver 9
+constexpr uint8_t rxMpduCmd = 0xc1;       // grpLegacy RX notification (REPLY_RX_MPDU_CMD)
+constexpr uint8_t barFrameRelease = 0xc2; // grpLegacy RX notification (BAR_FRAME_RELEASE)
+constexpr uint8_t frameRelease = 0xc3;    // grpLegacy RX notification (FRAME_RELEASE)
+constexpr uint8_t baNotifCmd = 0xc5;      // grpLegacy RX notification
 } // namespace data_cmd
 
 namespace tx_flags {
@@ -49,6 +52,16 @@ constexpr uint32_t duplicate = 1u << 22;
 constexpr uint32_t staIdMask = 0x1f000000u;
 constexpr uint8_t mflg1MicCrcLenMask = 0xf0u; // IWL_RX_MPDU_MFLG1_MIC_CRC_LEN_MASK (2-byte words)
 constexpr uint8_t mflg2Pad = 0x20u;
+constexpr uint8_t mflg2Amsdu = 0x40u;         // IWL_RX_MPDU_MFLG2_AMSDU (fw/api/rx.h:188)
+constexpr uint8_t amsduLastSubframe = 0x80u;  // IWL_RX_MPDU_AMSDU_LAST_SUBFRAME (fw/api/rx.h:193)
+constexpr uint32_t reorderNssnMask = 0x00000fffu;
+constexpr uint32_t reorderSnMask = 0x00fff000u;
+constexpr uint32_t reorderSnShift = 12u;
+constexpr uint32_t reorderBaidMask = 0x7f000000u;
+constexpr uint32_t reorderBaidShift = 24u;
+constexpr uint32_t reorderOldSn = 0x80000000u;
+constexpr uint8_t reorderInvalidBaid = 0x7fu;
+constexpr uint16_t phyInfoAmpdu = 1u << 5;    // IWL_RX_MPDU_PHY_AMPDU (fw/api/rx.h:269)
 } // namespace rx_status
 
 namespace rate_v2 {
@@ -66,6 +79,12 @@ constexpr uint32_t chanWidthMask = 0x7u << chanWidthPos;
 constexpr uint32_t antA = 1u << 14;
 constexpr uint32_t antB = 1u << 15;
 constexpr uint32_t antAb = antA | antB;
+constexpr uint32_t heGiLtfPos = 20u;
+constexpr uint32_t heGiLtfMask = 0x7u << heGiLtfPos;
+constexpr uint32_t sgiMask = 1u << heGiLtfPos;
+constexpr uint32_t heTypePos = 23u;
+constexpr uint32_t heTypeMask = 0x3u << heTypePos;
+constexpr uint32_t he106TMask = 1u << 26;
 } // namespace rate_v2
 
 // Packed wire structs matching Linux fw/api/{tx.h,rx.h} for c110 (TX_CMD v12, TX_RSP v9, RX_MPDU v3..v10).
@@ -147,6 +166,20 @@ struct __attribute__((packed)) CompressedBaNotif {
     uint16_t raTidCnt;
 };
 static_assert(sizeof(CompressedBaNotif) == 32);
+
+// Verified against Linux fw/api/rx.h:870-907 (FRAME_RELEASE & BAR_FRAME_RELEASE notifications).
+struct __attribute__((packed)) FrameReleaseNotif {
+    uint8_t baid;
+    uint8_t reserved;
+    uint16_t nssn;
+};
+static_assert(sizeof(FrameReleaseNotif) == 4);
+
+struct __attribute__((packed)) BarFrameReleaseNotif {
+    uint32_t staTid;
+    uint32_t baInfo;
+};
+static_assert(sizeof(BarFrameReleaseNotif) == 8);
 
 struct __attribute__((packed)) RxMpduDescV3 {
     // DW2..DW6 common header (20 B)
@@ -234,9 +267,16 @@ struct DecodedRxMpdu {
     uint8_t channel = 0;
     int8_t signalDbm = -127;
     uint8_t staId = 0;
+    uint8_t reorderBaid = rx_status::reorderInvalidBaid;
+    uint16_t reorderSn = 0;
+    uint16_t reorderNssn = 0;
     bool ccmpDecrypted = false;
     bool cipherRejected = false;
     bool duplicate = false;
+    bool reorderOldSn = false;
+    bool amsdu = false;
+    bool amsduLast = false;
+    bool ampdu = false;
     PhyMode phyMode = PhyMode::Legacy;
     uint8_t widthMHz = 20;
     uint8_t streams = 1;
@@ -245,6 +285,9 @@ struct DecodedRxMpdu {
 };
 
 uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len);
+
+// Decode BZ v3 rate_n_flags (fw/api/rs.h:594-715) into a validated WhateverAir TxRate.
+bool decodeTxRate(uint32_t rateNFlags, TxRate &out);
 
 bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
                   Gp2RxClock &clock, DecodedRxMpdu &out);

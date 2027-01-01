@@ -2,46 +2,64 @@
 
 namespace wa::intel::bz {
 
+namespace {
+// Verified against Linux pcie/trans.c (_iwl_trans_pcie_grab_nic_access / release_nic_access):
+// PRPH and HBUS SRAM accesses require MAC awake (CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY).
+bool grabNicAccess(Pci &pci, bool &grabbed) {
+    grabbed = false;
+    uint32_t gp = 0;
+    if (!pci.read32(csr::gpCntrl, gp)) return false;
+    if ((gp & csr::gpMacStatus) != 0) return true;
+    if (!pci.write32(csr::gpCntrl, gp | csr::gpBzMacAccessReq)) return false;
+    for (unsigned i = 0; i < 15u; ++i) {
+        if (!pci.read32(csr::gpCntrl, gp)) return false;
+        if ((gp & csr::gpMacStatus) != 0) {
+            grabbed = true;
+            return true;
+        }
+        pci.sleepMs(1);
+    }
+    pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
+    return false;
+}
+
+void releaseNicAccess(Pci &pci, bool grabbed) {
+    if (!grabbed) return;
+    uint32_t gp = 0;
+    if (pci.read32(csr::gpCntrl, gp)) {
+        pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
+    }
+}
+} // namespace
+
 bool writeUmacPrph(Pci &pci, uint32_t offset, uint32_t value) {
+    bool grabbed = false;
+    if (!grabNicAccess(pci, grabbed)) return false;
     const uint32_t addr = ((offset + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
-    return pci.write32(csr::hbusTargPrphWaddr, addr) && pci.write32(csr::hbusTargPrphWdat, value);
+    const bool ok = pci.write32(csr::hbusTargPrphWaddr, addr) && pci.write32(csr::hbusTargPrphWdat, value);
+    releaseNicAccess(pci, grabbed);
+    return ok;
 }
 
 bool readUmacPrph(Pci &pci, uint32_t offset, uint32_t &value) {
+    bool grabbed = false;
+    if (!grabNicAccess(pci, grabbed)) return false;
     const uint32_t addr = ((offset + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
-    return pci.write32(csr::hbusTargPrphRaddr, addr) && pci.read32(csr::hbusTargPrphRdat, value);
+    const bool ok = pci.write32(csr::hbusTargPrphRaddr, addr) && pci.read32(csr::hbusTargPrphRdat, value);
+    releaseNicAccess(pci, grabbed);
+    return ok;
 }
 
 bool readSram32(Pci &pci, uint32_t addr, uint32_t *out, unsigned dwords) {
     if (!addr || (addr & 3u) != 0 || !out || !dwords) return false;
-
-    uint32_t gp = 0;
-    if (!pci.read32(csr::gpCntrl, gp)) return false;
-    const bool needGrab = (gp & csr::gpMacStatus) == 0;
-    if (needGrab) {
-        if (!pci.write32(csr::gpCntrl, gp | csr::gpBzMacAccessReq)) return false;
-        bool awake = false;
-        for (unsigned i = 0; i < 15u; ++i) {
-            if (!pci.read32(csr::gpCntrl, gp)) return false;
-            if ((gp & csr::gpMacStatus) != 0) {
-                awake = true;
-                break;
-            }
-            pci.sleepMs(1);
-        }
-        if (!awake) {
-            pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
-            return false;
-        }
-    }
+    bool grabbed = false;
+    if (!grabNicAccess(pci, grabbed)) return false;
 
     bool ok = pci.write32(csr::hbusTargMemRaddr, addr);
     for (unsigned i = 0; ok && i < dwords; ++i) {
         ok = pci.read32(csr::hbusTargMemRdat, out[i]);
     }
-    if (needGrab && pci.read32(csr::gpCntrl, gp)) {
-        pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
-    }
+    releaseNicAccess(pci, grabbed);
     return ok;
 }
 
@@ -302,28 +320,82 @@ bool RxRing::restockAll(Pci &pci) {
     return pushDoorbell(pci);
 }
 
-int RxRing::poll(Pci &pci, DeliveryFn callback, void *ctx) {
-    if (!allocated || !callback) return -1;
-    uint16_t closedRaw = 0;
-    __builtin_memcpy(&closedRaw, rbStatus.cpu, sizeof(closedRaw));
+bool RxRing::hasPending() const {
+    if (!allocated || !rbStatus.cpu) return false;
+    const uint16_t closedRaw =
+        __atomic_load_n(reinterpret_cast<const uint16_t *>(rbStatus.cpu), __ATOMIC_ACQUIRE);
     const uint32_t closed = uint32_t(closedRaw) & (ringSize - 1u);
+    return readIdx != closed;
+}
+
+int RxRing::poll(Pci &pci, DeliveryFn callback, void *ctx, CanContinueFn canContinue) {
+    if (!allocated || !callback) return -1;
+    if (canContinue && !canContinue(ctx)) return 0;
+    const uint16_t closedRaw =
+        __atomic_load_n(reinterpret_cast<const uint16_t *>(rbStatus.cpu), __ATOMIC_ACQUIRE);
+    const uint32_t closed = uint32_t(closedRaw) & (ringSize - 1u);
+    const uint32_t mask = ringSize - 1u;
 
     int delivered = 0;
+    uint32_t recycled = 0;
     while (readIdx != closed) {
         RxCompletionDescBz cd{};
         __builtin_memcpy(&cd, usedBd.cpu + readIdx * sizeof(RxCompletionDescBz), sizeof(cd));
-        if ((cd.flags & rxCdFlagFragmented) != 0 || cd.rbid == 0 || cd.rbid > ringSize) {
-            return -1;
+
+        // Verified against Linux pcie/rx.c:1564-1591 (iwl_pcie_rx_count_rbs):
+        // Multi-RB fragmented completions (e.g. >4 KiB A-MSDU) must wait until the final
+        // unfragmented descriptor lands, then recycle every RB cleanly instead of faulting.
+        if ((cd.flags & rxCdFlagFragmented) != 0) {
+            uint32_t probe = readIdx;
+            uint32_t count = 1;
+            bool incomplete = false;
+            while (true) {
+                probe = (probe + 1u) & mask;
+                if (probe == closed) {
+                    incomplete = true;
+                    break;
+                }
+                RxCompletionDescBz nextCd{};
+                __builtin_memcpy(&nextCd, usedBd.cpu + probe * sizeof(RxCompletionDescBz),
+                                 sizeof(nextCd));
+                ++count;
+                if ((nextCd.flags & rxCdFlagFragmented) == 0) break;
+                if (count >= ringSize) return -1;
+            }
+            if (incomplete) break;
+            for (uint32_t i = 0; i < count; ++i) {
+                RxCompletionDescBz part{};
+                __builtin_memcpy(&part, usedBd.cpu + readIdx * sizeof(RxCompletionDescBz),
+                                 sizeof(part));
+                if (part.rbid == 0 || part.rbid > ringSize) return -1;
+                const uint32_t pidx = uint32_t(part.rbid) - 1u;
+                if (!ownedByHw[pidx]) return -1;
+                RxTransferDesc refill{};
+                refill.rbid = part.rbid;
+                refill.addr = buffers[pidx].io;
+                __builtin_memcpy(freeBd.cpu + writeIdx * sizeof(RxTransferDesc), &refill,
+                                 sizeof(refill));
+                writeIdx = (writeIdx + 1u) & mask;
+                readIdx = (readIdx + 1u) & mask;
+                ++recycled;
+            }
+            if ((recycled & 31u) == 0 && (writeIdx & ~7u) != writeActual && !pushDoorbell(pci)) {
+                return -1;
+            }
+            continue;
         }
+
+        if (cd.rbid == 0 || cd.rbid > ringSize) return -1;
         const uint32_t idx = uint32_t(cd.rbid) - 1u;
         if (!ownedByHw[idx]) return -1;
         ownedByHw[idx] = false;
 
         RxMessage msg{};
-        if (!parseRxPacket(buffers[idx].cpu, rxBufferBytes, msg)) {
-            return -1;
+        const bool valid = parseRxPacket(buffers[idx].cpu, rxBufferBytes, msg);
+        if (valid) {
+            callback(ctx, msg);
+            ++delivered;
         }
-        callback(ctx, msg);
 
         // Recycle buffer immediately into the next free BD slot.
         RxTransferDesc refill{};
@@ -331,12 +403,17 @@ int RxRing::poll(Pci &pci, DeliveryFn callback, void *ctx) {
         refill.addr = buffers[idx].io;
         __builtin_memcpy(freeBd.cpu + writeIdx * sizeof(RxTransferDesc), &refill, sizeof(refill));
         ownedByHw[idx] = true;
-        writeIdx = (writeIdx + 1u) & (ringSize - 1u);
-        readIdx = (readIdx + 1u) & (ringSize - 1u);
-        ++delivered;
+        writeIdx = (writeIdx + 1u) & mask;
+        readIdx = (readIdx + 1u) & mask;
+        ++recycled;
+
+        if ((recycled & 31u) == 0 && (writeIdx & ~7u) != writeActual && !pushDoorbell(pci)) {
+            return -1;
+        }
+        if (valid && canContinue && !canContinue(ctx)) break;
     }
 
-    if (delivered > 0 && (writeIdx & ~7u) != writeActual) {
+    if (recycled > 0 && (writeIdx & ~7u) != writeActual) {
         if (!pushDoorbell(pci)) return -1;
     }
     return delivered;

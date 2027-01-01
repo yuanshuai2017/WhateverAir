@@ -95,6 +95,8 @@ bool WhateverAirBE200::start(IOService *provider) {
         return false;
     }
     if (!IOService::start(provider)) return false;
+    // Prefer 1-vector MSI-X on BE200 (matching Linux iwlmld) with automatic MSI fallback if declined.
+    (void)dev->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, 1, 0);
     auto *space = IOMallocZero(sizeof(Card));
     if (!space) {
         IOService::stop(provider);

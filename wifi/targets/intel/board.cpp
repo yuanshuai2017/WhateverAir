@@ -55,7 +55,7 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
     m.session.restoreStats(summary.station);
 
     where = "boot";
-    const bool kicked = m.start(images, pnvm, 64, owners, directOwners);
+    const bool kicked = m.start(images, pnvm, 512, owners, directOwners);
     const bool ready = kicked && m.waitBootReady(4000);
     if (ready) {
         if (first) __builtin_memcpy(radio.address, m.bootState().info().macAddress, 6);
@@ -118,7 +118,7 @@ bool Board::stop(Radio &radio, Cause why) {
         ++summary.failures;
         if (summary.online) {
             where = "runtime";
-            detail = "runtime-exit";
+            detail = m.faultTag() ? m.faultTag() : "runtime-exit";
         }
         faultStep = where;
         faultResult = detail;
@@ -178,19 +178,21 @@ void Board::snapshot(const Machine &m) {
     s.funcScratch = m.lastFuncScratchValue();
     s.skuId0 = b.aliveInfo.skuId[0];
     const auto &fw = m.fwError();
-    s.umacErrValid = fw.umacErrValid;
-    s.umacErrId = fw.umacErrId;
-    s.umacBlink1 = fw.umacBlink1;
-    s.umacBlink2 = fw.umacBlink2;
-    s.umacData1 = fw.umacData1;
-    s.umacData2 = fw.umacData2;
-    s.umacData3 = fw.umacData3;
-    s.lmacErrValid = fw.lmacErrValid;
-    s.lmacErrId = fw.lmacErrId;
-    s.lmacHwStatus0 = fw.lmacHwStatus0;
-    s.lmacBlink2 = fw.lmacBlink2;
-    s.lmacData1 = fw.lmacData1;
-    s.lmacData2 = fw.lmacData2;
+    if (fw.umacErrValid || fw.lmacErrValid) lastFaultFwErr = fw;
+    const auto &efw = (fw.umacErrValid || fw.lmacErrValid) ? fw : lastFaultFwErr;
+    s.umacErrValid = efw.umacErrValid;
+    s.umacErrId = efw.umacErrId;
+    s.umacBlink1 = efw.umacBlink1;
+    s.umacBlink2 = efw.umacBlink2;
+    s.umacData1 = efw.umacData1;
+    s.umacData2 = efw.umacData2;
+    s.umacData3 = efw.umacData3;
+    s.lmacErrValid = efw.lmacErrValid;
+    s.lmacErrId = efw.lmacErrId;
+    s.lmacHwStatus0 = efw.lmacHwStatus0;
+    s.lmacBlink2 = efw.lmacBlink2;
+    s.lmacData1 = efw.lmacData1;
+    s.lmacData2 = efw.lmacData2;
 }
 
 } // namespace wa::intel::be200

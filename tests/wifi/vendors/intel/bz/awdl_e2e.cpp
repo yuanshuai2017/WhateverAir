@@ -114,6 +114,8 @@ public:
 
     unsigned rxDoorbells = 0;
     unsigned staMacRemoves = 0;
+    bool staMacAssoc = false;
+    bool sta0Flushed = false;
     unsigned awdlMacAdds = 0;
     unsigned awdlMacRemoves = 0;
     unsigned auxStaAdds = 0;
@@ -324,6 +326,7 @@ public:
                     nextInitPtr = (nextInitPtr + 3u) & (TxQueue::capacity - 1u);
                     *slot = {true, scd.u.add.staMask, scd.u.add.tid, qid,
                              scd.u.add.tfdqDramAddr, scd.u.add.bcDramAddr, initPtr, initPtr};
+                    if (scd.u.add.staMask == 1u) sta0Flushed = false;
                     TxQueueCfgRsp rsp{uint16_t(qid), 0, uint16_t(initPtr), 0};
                     injectRx(wh.groupId, wh.cmd, 0, wh.sequence,
                              reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
@@ -367,6 +370,7 @@ public:
                     }
                 }
                 rsp.numFlushedQueues = n;
+                if (fl.staId == 0u) sta0Flushed = true;
                 ++txFlushCount;
                 injectRx(wh.groupId, wh.cmd, 0, wh.sequence,
                          reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
@@ -413,6 +417,12 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staRemove) {
                 RemoveStaCmd rm{};
                 memcpy(&rm, buf + sizeof(wh), sizeof(rm));
+                if (rm.staId == 0u) {
+                    assert(!staMacAssoc &&
+                           "MAC_CONFIG(is_assoc=0) must precede STA_REMOVE(0) (UMAC 0x20103311)");
+                    assert(sta0Flushed &&
+                           "TXPATH_FLUSH(0) must precede STA_REMOVE(0)");
+                }
                 for (const auto &q : txqs) {
                     assert(!(q.active && (q.staMask & (1u << rm.staId))) &&
                            "All TVQM queues for STA must be removed BEFORE STA_REMOVE");
@@ -421,7 +431,14 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::macConfig) {
                 MacConfigCmd mc{};
                 memcpy(&mc, buf + sizeof(wh), sizeof(mc));
-                if (mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Remove)) ++staMacRemoves;
+                if (mc.idAndColor == 0) {
+                    if (mc.action == uint32_t(CtxtAction::Add)) staMacAssoc = false;
+                    else if (mc.action == uint32_t(CtxtAction::Modify)) staMacAssoc = (mc.client.isAssoc != 0);
+                    else if (mc.action == uint32_t(CtxtAction::Remove)) {
+                        staMacAssoc = false;
+                        ++staMacRemoves;
+                    }
+                }
                 if (mc.idAndColor == awdl_id::macId) {
                     if (mc.action == uint32_t(CtxtAction::Add)) ++awdlMacAdds;
                     if (mc.action == uint32_t(CtxtAction::Remove)) ++awdlMacRemoves;
@@ -874,24 +891,39 @@ void testLinkedSameChannelRocCoexistence() {
     }
     assert(host.joinedFlag && machine.session.online());
 
-    // Same-channel ch 149 AWDL MUST still go through scoped ROC_CMD (never bypassing ROC via shared=true)!
+    // While Station is associated, BE200 honestly declines exclusive 20 MHz ROC_CMD visits
+    // so AWDL background announcements NEVER preempt Station VHT80/HE80 RX/TX (live: 5061 visits,
+    // 4363 rxDiscarded, 448 ms TX stall). Station Ethernet continues uninterrupted.
     const uint64_t epoch = now;
     publishAwdlPlan(radio, pci, epoch, 149, 124, 3, 1);
     for (unsigned i = 1; i < 16; ++i) radio.proximity.plan.air.slots[i] = {0, 0};
     radio.proximity.plan.bitmap = 0x0001u;
 
-    for (int i = 0; i < 10 && pci.announcementsTx == 0; ++i) stepAll(machine, radio, now, 1000);
-    assert(pci.rocAdds == 1 && pci.rocChannel == 149 && pci.announcementsTx >= 1);
+    for (int i = 0; i < 16; ++i) stepAll(machine, radio, now, 1000);
+    assert(pci.rocAdds == 0 && pci.auxStaAdds == 0 && !machine.isAwdlActive() &&
+           "Linked Station must not be preempted by exclusive 20 MHz AWDL ROC_CMD");
     assert(pci.phy2Adds == 0 && pci.link3Adds == 0);
 
-    // Station leave tears down ROC cleanly and keeps MAC 0 resident.
+    uint8_t wifiEth[60]{};
+    const uint8_t dst[6] = {0x02, 0x55, 0x66, 0x77, 0x88, 0x99};
+    memcpy(wifiEth, dst, 6);
+    memcpy(wifiEth + 6, pci.staMac, 6);
+    wifiEth[12] = 0x08; wifiEth[13] = 0x00;
+    memcpy(wifiEth + 14, "NoRocPreempt", 12);
+    const Flow staFlow{machine.session.station().id(), {}};
+    assert(machine.session.send(staFlow, now, wifiEth, sizeof(wifiEth)) == Offer::Queued);
+    for (int i = 0; i < 6 && host.rxEth.empty(); ++i) stepAll(machine, radio, now, 2000);
+    assert(host.rxEth.size() == 1 && memcmp(host.rxEth[0].data() + 14, "NoRocPreempt", 12) == 0);
+
+    // Station leave tears down STA 0 in Linux IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC order
+    // (MAC is_assoc=0 -> TXPATH_FLUSH -> SCD_REMOVE -> STA_REMOVE) and keeps MAC 0 resident.
     assert(machine.session.leave(Cause::Requested));
     for (int i = 0; i < 10 && !machine.session.idle(); ++i) stepAll(machine, radio, now, 2000, true);
-    assert(machine.session.idle() && pci.rocRemoves == 1 && pci.auxStaRemoves == 1);
+    assert(machine.session.idle() && pci.rocAdds == 0 && pci.rocRemoves == 0 && pci.auxStaRemoves == 0);
     assert(pci.staMacRemoves == 0);
 
-    // Run 22 additional AWDL superframes (>132 HCMDs) so CommandRing crosses capacity=128
-    // (0x7f -> 0x80) without wrapping HBUS_TARG_WRPTR to 0 (reproduces live UMAC 0x201010a3).
+    // Once unassociated, standalone AWDL ROC_CMD resumes cleanly and runs 22 superframes (>132 HCMDs)
+    // so CommandRing crosses capacity=128 (0x7f -> 0x80) without wrapping HBUS_TARG_WRPTR to 0.
     for (unsigned cycle = 1; cycle <= 22; ++cycle) {
         const uint32_t beforeAdds = pci.rocAdds;
         const uint64_t awStart = epoch + uint64_t(cycle) * 16ULL * 65536ULL;
@@ -902,6 +934,7 @@ void testLinkedSameChannelRocCoexistence() {
         for (int i = 0; i < 6 && machine.isAwdlActive(); ++i) stepAll(machine, radio, now, 2000);
         assert(!machine.isAwdlActive() && !machine.isFaulted());
     }
+    assert(pci.awdlMacAdds == 1 && pci.rocAdds == 22 && pci.rocRemoves == 22);
     assert(machine.cmdState().writeIndex() >= 140u && machine.cmdState().pending() == 0);
 
     assert(machine.shutdown(Cause::Requested) && dma.liveCount() == 0);

@@ -270,12 +270,13 @@ bool AwdlController::leaveChannel() {
     return true;
 }
 
-bool AwdlController::close() {
+bool AwdlController::close(uint16_t *outSeq) {
     if (!leaveChannel()) return false;
     for (auto &s : peers) s = {};
     if (!macInstalled) return true;
     uint16_t seq = 0;
     if (!sendMac(CtxtAction::Remove, seq)) return false;
+    if (outSeq) *outSeq = seq;
     macInstalled = false;
     localMac = {};
     return true;

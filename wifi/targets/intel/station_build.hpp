@@ -19,7 +19,9 @@ inline constexpr unsigned boardVersion = 2;
 #endif
 
 #ifdef WA_TX_BA
-inline constexpr auto initiateBa = BlockAckPolicy::Host;
+// Verified against Linux mld/mac80211.c:260 (IEEE80211_HW_TX_AMPDU_SETUP_IN_HW):
+// BE200 firmware owns TX ADDBA/A-MPDU negotiation autonomously on QoS TVQM queues.
+inline constexpr auto initiateBa = BlockAckPolicy::Device;
 #else
 inline constexpr auto initiateBa = BlockAckPolicy::Disabled;
 #endif
@@ -31,7 +33,8 @@ inline constexpr auto reorderBa = BlockAckPolicy::Disabled;
 #endif
 
 #ifdef WA_AWDL
-using StationBuild = StationSetup<stationMode, initiateBa, reorderBa, initiateBa, reorderBa>;
+using StationBuild = StationSetup<stationMode, initiateBa, reorderBa,
+                                  BlockAckPolicy::Disabled, BlockAckPolicy::Disabled>;
 #else
 using StationBuild = StationSetup<stationMode, initiateBa, reorderBa>;
 #endif

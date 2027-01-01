@@ -20,34 +20,9 @@ constexpr uint16_t maxMpduLen = 3839;  // Matches 4 KiB RX buffer & TLC sweet sp
 // Verified directly from c110.ucode TLV 48 (CMD_VERSIONS) & Linux fw/api/{rs.h,datapath.h}.
 namespace awdl_cmd {
 constexpr uint8_t grpDataPath = mld_cmd::grpDataPath;
-constexpr uint8_t tlcConfig = mld_cmd::tlcConfig; // TLC_MNG_CONFIG_CMD (44 B, wire version 0)
-constexpr uint8_t rxBaidConfig = 0x16;            // RX_BAID_ALLOCATION_CONFIG_CMD (16 B, wire version 0)
+constexpr uint8_t tlcConfig = mld_cmd::tlcConfig;       // TLC_MNG_CONFIG_CMD (44 B, wire version 0)
+constexpr uint8_t rxBaidConfig = mld_cmd::rxBaidConfig; // RX_BAID_ALLOCATION_CONFIG_CMD (16 B, wire version 0)
 } // namespace awdl_cmd
-
-namespace rx_baid_action {
-constexpr uint32_t add = 0;
-constexpr uint32_t modify = 1;
-constexpr uint32_t remove = 2;
-} // namespace rx_baid_action
-
-// Verified against Linux fw/api/datapath.h (struct iwl_rx_baid_cfg_cmd, ver 2 on c110).
-struct __attribute__((packed)) RxBaidCfgCmdV2 {
-    uint32_t action;
-    union {
-        struct __attribute__((packed)) {
-            uint32_t staIdMask;
-            uint8_t tid;
-            uint8_t reserved[3];
-            uint16_t ssn;
-            uint16_t winSize;
-        } alloc;
-        struct __attribute__((packed)) {
-            uint32_t staIdMask;
-            uint32_t tid;
-        } remove;
-    } u;
-};
-static_assert(sizeof(RxBaidCfgCmdV2) == 16);
 
 // Manages BE200 virtual BSS_STA AWDL contexts:
 // - MAC 2 (FW_MAC_TYPE_BSS_STA) with secondary AWDL MAC address
@@ -99,7 +74,7 @@ public:
     SettingResult setIdentity(const MacAddress &mac, bool on, uint16_t *outSeq = nullptr);
     bool tune(ChannelSpec target, ChannelSpec stationHome);
     bool leaveChannel();
-    bool close();
+    bool close(uint16_t *outSeq = nullptr);
 
     PeerReply bindPeer(const PeerIdentity &peer);
     PeerReply releasePeer(const PeerIdentity &peer, bool txEmpty);

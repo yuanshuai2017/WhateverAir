@@ -144,11 +144,15 @@ void testRxMpduAndGp2Clock() {
     RxMpduDescV3 desc{};
     desc.mpduLen = 50; // 26 + 8 + 2 (pad) + 10 (body) + 4 (FCS)
     desc.macFlags1 = 0x20u; // mic_crc_len = (0x20 >> 3) = 4 bytes FCS
-    desc.macFlags2 = rx_status::mflg2Pad;
+    desc.macFlags2 = rx_status::mflg2Pad | rx_status::mflg2Amsdu;
+    desc.amsduInfo = rx_status::amsduLastSubframe | 2u;
+    desc.phyInfo = rx_status::phyInfoAmpdu;
     desc.macPhyBand = (0u << 6); // 5 GHz (PHY_BAND_5 = 0)
     desc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::srcStaFound |
                   rx_status::keyValid | rx_status::icvOk | rx_status::micOk |
                   rx_status::secCcm | rx_status::decrypted | (3u << 24);
+    desc.reorderData = rx_status::reorderOldSn | (5u << rx_status::reorderBaidShift) |
+                       (0x123u << rx_status::reorderSnShift) | 0x125u;
     desc.rateNFlags = rate_v2::modHe | rate_v2::nssMskV3 | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
     desc.energyA = 55;
     desc.energyB = 49;
@@ -174,9 +178,46 @@ void testRxMpduAndGp2Clock() {
     assert(out.frame[0] == 0x88 && out.frame[26 + 8 + 2 + 9] == 0x5a);
     assert(out.band == 5 && out.channel == 149 && out.signalDbm == -49);
     assert(out.staId == 3 && out.ccmpDecrypted && !out.cipherRejected);
+    assert(out.reorderBaid == 5u && out.reorderSn == 0x123u && out.reorderNssn == 0x125u &&
+           out.reorderOldSn && out.amsdu && out.amsduLast);
     assert(out.ccmpKeyId == 2 && out.ccmpPn == 0x001122334455ULL);
-    assert(out.phyMode == wa::PhyMode::He && out.widthMHz == 80 && out.streams == 2);
+    assert(out.phyMode == wa::PhyMode::He && out.widthMHz == 80 && out.streams == 2 && out.ampdu);
     assert(out.moment.source == wa::RxMoment::Arrival && out.moment.us == 5000000ULL);
+
+    // 1w. Verify decodeTxRate for CCK, OFDM, HT, VHT, and HE SU v3 rate_n_flags + negative cases.
+    {
+        wa::TxRate r{};
+        assert(decodeTxRate(rate_v2::modCck | 3u, r) && r.mode == wa::PhyMode::Legacy && r.legacy == 22u);
+        assert(decodeTxRate(rate_v2::modOfdm | 7u, r) && r.mode == wa::PhyMode::Legacy && r.legacy == 108u);
+        assert(!decodeTxRate(rate_v2::modCck | 5u, r));
+
+        // HT 40 MHz 2-SS MCS 15 (nssMskV3=0x20 | code=7 -> MCS 15), 400 ns SGI.
+        const uint32_t ht15 = rate_v2::modHt | (1u << rate_v2::chanWidthPos) |
+                              rate_v2::nssMskV3 | 7u | rate_v2::sgiMask;
+        assert(decodeTxRate(ht15, r) && r.mode == wa::PhyMode::Ht && r.mcs == 15 &&
+               r.streams == 2 && r.widthMHz == 40 && r.giNs == 400 && r.mbps() == 300);
+
+        // VHT 80 MHz 2-SS MCS 9 400 ns SGI -> 866 Mbps; VHT 20 MHz 1-SS MCS 9 must fail!
+        const uint32_t vht80 = rate_v2::modVht | (2u << rate_v2::chanWidthPos) |
+                               rate_v2::nssMskV3 | 9u | rate_v2::sgiMask;
+        assert(decodeTxRate(vht80, r) && r.mode == wa::PhyMode::Vht && r.mcs == 9 &&
+               r.streams == 2 && r.widthMHz == 80 && r.giNs == 400 && r.mbps() > 800);
+        const uint32_t vht20Bad = rate_v2::modVht | 9u; // 20 MHz 1-SS MCS 9 illegal
+        assert(!decodeTxRate(vht20Bad, r));
+
+        // HE SU 80 MHz 2-SS MCS 11 with GI 0.8 / 1.6 / 3.2 us; reject HE MU and 106-tone RU!
+        const uint32_t he80 = rate_v2::modHe | (2u << rate_v2::chanWidthPos) |
+                              rate_v2::nssMskV3 | 11u;
+        assert(decodeTxRate(he80 | (0u << rate_v2::heGiLtfPos), r) &&
+               r.mode == wa::PhyMode::He && r.mcs == 11 && r.streams == 2 &&
+               r.widthMHz == 80 && r.giNs == 800 && r.mbps() > 1100);
+        assert(decodeTxRate(he80 | (2u << rate_v2::heGiLtfPos), r) && r.giNs == 1600);
+        assert(decodeTxRate(he80 | (3u << rate_v2::heGiLtfPos), r) && r.giNs == 3200);
+        assert(decodeTxRate(he80 | (4u << rate_v2::heGiLtfPos), r) && r.giNs == 800);
+        assert(!decodeTxRate(he80 | (5u << rate_v2::heGiLtfPos), r));
+        assert(!decodeTxRate(he80 | (2u << rate_v2::heTypePos), r)); // HE MU rejected
+        assert(!decodeTxRate(he80 | rate_v2::he106TMask, r));        // 106T RU rejected
+    }
 
     // 1z. Rate v3 NSS bit is BIT(5) (0x20), NOT v2 BIT(4) (0x10, which is MCS bit 4 on c110)!
     {
@@ -405,6 +446,11 @@ void testUmacScannerV18() {
     plan.count = 1;
     plan.targets[0][0] = 6;
     memcpy(plan.targets[0] + 1, "TestAP", 6);
+    const uint8_t targetBssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x11};
+    memcpy(plan.bssid, targetBssid, 6);
+    const uint8_t extraProbeIe[] = {0xdd, 4, 0x00, 0x17, 0xf2, 0x0a};
+    plan.probe.used = sizeof(extraProbeIe);
+    memcpy(plan.probe.data, extraProbeIe, sizeof(extraProbeIe));
 
     const wa::MacAddress mac{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x09}};
     UmacScanner scanner(pci, ring);
@@ -425,11 +471,40 @@ void testUmacScannerV18() {
     assert(req.uid == 0u && req.uid == scanner.uid());
     assert(req.oocPriority == 6u && req.scanParams.generalParams.scanPriority == 6u);
     assert(req.scanParams.channelParams.flags == (1u << 5)); // IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER
-    assert(req.scanParams.probeParams.preq.macHeader.offset == 0 &&
-           req.scanParams.probeParams.preq.macHeader.len == 26u &&
-           req.scanParams.probeParams.preq.buf[24] == 0u &&
-           req.scanParams.probeParams.preq.buf[25] == 0u);
+    const auto &preq = req.scanParams.probeParams.preq;
+    assert(preq.macHeader.offset == 0 && preq.macHeader.len == 26u &&
+           preq.buf[24] == 0u && preq.buf[25] == 0u);
+    assert(memcmp(preq.buf + 16, targetBssid, 6) == 0 &&
+           "Directed BSSID scan must populate Probe Request BSSID");
+    // 2.4 GHz band_data[0]: Supported Rates (ID 1, 8 rates) + Ext Rates (ID 50, 4 rates) + DS Param (ID 3, len 1).
+    assert(preq.bandData[0].offset == 26u && preq.bandData[0].len == 19u &&
+           preq.buf[preq.bandData[0].offset] == 1u && preq.buf[preq.bandData[0].offset + 1] == 8u &&
+           preq.buf[preq.bandData[0].offset + 10] == 50u && preq.buf[preq.bandData[0].offset + 11] == 4u &&
+           preq.buf[preq.bandData[0].offset + 16] == 3u && preq.buf[preq.bandData[0].offset + 17] == 1u &&
+           "2.4 GHz Probe Request must carry Supported Rates + Ext Rates + DS Param placeholder");
+    // 5 GHz band_data[1]: Supported Rates (ID 1, 8 OFDM rates).
+    assert(preq.bandData[1].offset == 45u && preq.bandData[1].len == 10u &&
+           preq.buf[preq.bandData[1].offset] == 1u && preq.buf[preq.bandData[1].offset + 1] == 8u &&
+           preq.buf[preq.bandData[1].offset + 2] == 0x0cu &&
+           "5 GHz Probe Request must carry OFDM Supported Rates");
+    // common_data: plan.probe extra IEs + 9-byte WFA TPC Report IE (0xdd, 0x07, 00:50:f2:08:00:00:00).
+    assert(preq.commonData.offset == 55u && preq.commonData.len == sizeof(extraProbeIe) + 9u &&
+           memcmp(preq.buf + preq.commonData.offset, extraProbeIe, sizeof(extraProbeIe)) == 0 &&
+           preq.buf[preq.commonData.offset + sizeof(extraProbeIe)] == 0xddu &&
+           preq.buf[preq.commonData.offset + sizeof(extraProbeIe) + 1] == 7u &&
+           preq.buf[preq.commonData.offset + sizeof(extraProbeIe) + 5] == 8u &&
+           "common_data must append plan.probe IEs and WFA TPC Report IE");
     assert((req.scanParams.generalParams.flags & scan_flags_v2::passAll) != 0);
+    assert((req.scanParams.generalParams.flags & scan_flags_v2::adaptiveDwell) != 0);
+    assert((req.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) != 0);
+    assert(req.scanParams.generalParams.adwellDefault2g == 2u &&
+           req.scanParams.generalParams.adwellDefault5g == 8u &&
+           req.scanParams.generalParams.adwellDefaultSocialChn == 10u &&
+           req.scanParams.generalParams.adwellMaxBudget == 100u);
+    assert(req.scanParams.generalParams.maxOutOfTime[0] == 0u &&
+           req.scanParams.generalParams.suspendTime[0] == 0u);
+    assert(req.scanParams.channelParams.nApsOverride[0] == 10u &&
+           req.scanParams.channelParams.nApsOverride[1] == 2u);
     assert(req.scanParams.channelParams.count == 3);
     assert(req.scanParams.channelParams.channelConfig[0].channelNum == 1);
     assert((req.scanParams.channelParams.channelConfig[0].flags >> chanCfgFlagsBandPos) == phy_band::ghz24);
@@ -491,6 +566,113 @@ void testUmacScannerV18() {
         assert(scanner.completeNotification(rmsg, doneOwner, wasAborted));
         assert(doneOwner == 100 + round && !wasAborted);
     }
+
+    // Linked sliced scan across 4 active + 2 passive channels must split cleanly via cursor and
+    // program Linux WILD timing (120ms / 30ms); non-sliced linked scan must use FRAGMENTED (44/95/3).
+    wa::Region bigReg{};
+    bigReg.count = 6;
+    bigReg.rules[0] = {1, 40, true, false, false};
+    bigReg.rules[1] = {6, 40, true, false, false};
+    bigReg.rules[2] = {11, 40, true, false, false};
+    bigReg.rules[3] = {36, 80, true, false, false};
+    bigReg.rules[4] = {52, 80, true, false, true};
+    bigReg.rules[5] = {56, 80, true, false, true};
+    wa::ScanPlan multi{};
+    multi.method = wa::ScanMethod::Active;
+    multi.specified = 1;
+    multi.channels[1] = 2; multi.channels[6] = 2; multi.channels[11] = 2; multi.channels[36] = 2;
+    multi.channels[52] = 1; multi.channels[56] = 1;
+
+    uint32_t cur = 0;
+    std::vector<uint8_t> seenChans;
+    unsigned sliceCnt = 0;
+    do {
+        pci.writes.clear();
+        assert(scanner.start(200 + sliceCnt, multi, bigReg, mac, seq, true, cur, true) ==
+               wa::Submission::Accepted);
+        assert(ring.acknowledge(seq));
+        ScanReqUmacV18 sreq{};
+        memcpy(&sreq, pci.writes[0].bytes.data() + sizeof(CmdHeaderWide), sizeof(sreq));
+        assert(sreq.scanParams.generalParams.maxOutOfTime[0] == 120u &&
+               sreq.scanParams.generalParams.suspendTime[0] == 30u &&
+               sreq.scanParams.generalParams.adwellMaxBudget == 80u);
+        assert((sreq.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) == 0 &&
+               "Wildcard active scan must not set USE_ALL_RX_CHAINS (mld/scan.c:455)");
+        assert((sreq.scanParams.generalParams.flags & scan_flags_v2::multiSsid) == 0 &&
+               "Regular PASS_ALL scan must not set MULTI_SSID (mld/scan.c:440-496)");
+        assert(sreq.scanParams.channelParams.count >= 1 && sreq.scanParams.channelParams.count <= 2);
+        for (uint8_t i = 0; i < sreq.scanParams.channelParams.count; ++i) {
+            const auto &ccfg = sreq.scanParams.channelParams.channelConfig[i];
+            seenChans.push_back(ccfg.channelNum);
+            if (ccfg.channelNum < 52u) {
+                assert(sreq.scanParams.probeParams.directScan[0].id == 0u &&
+                       sreq.scanParams.probeParams.directScan[0].len == 0u);
+                assert((ccfg.flags & 0xfffffu) == 1u &&
+                       "Wildcard active channel must set BIT(0) in SSID bitmap so FW transmits Probe Requests (mld/scan.c:663,854)");
+            } else {
+                assert((ccfg.flags & 0xfffffu) == 0u &&
+                       "Passive DFS channel must leave SSID bitmap clear");
+            }
+        }
+        ScanCompleteUmac sc{};
+        sc.uid = scanner.uid();
+        sc.status = scan_complete_status::completed;
+        RxMessage smsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit,
+                       true, false, reinterpret_cast<const uint8_t *>(&sc), sizeof(sc)};
+        uint32_t nextCur = 99;
+        assert(scanner.completeNotification(smsg, doneOwner, wasAborted, &nextCur));
+        assert(!wasAborted);
+        cur = nextCur;
+        ++sliceCnt;
+    } while (cur != 0);
+    assert(sliceCnt == 4 && seenChans.size() == 6); // [1,6], [11,36], [52], [56]
+
+    // Non-sliced linked scan enables FRAGMENTED_LMAC1 (44ms/95ms, 3 fragments, 300ms budget).
+    pci.writes.clear();
+    assert(scanner.start(250, multi, bigReg, mac, seq, true, 0, false) == wa::Submission::Accepted);
+    assert(ring.acknowledge(seq));
+    {
+        ScanReqUmacV18 freq{};
+        memcpy(&freq, pci.writes[0].bytes.data() + sizeof(CmdHeaderWide), sizeof(freq));
+        assert((freq.scanParams.generalParams.flags & scan_flags_v2::fragmentedLmac1) != 0 &&
+               (freq.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) == 0 &&
+               freq.scanParams.generalParams.maxOutOfTime[0] == 44u &&
+               freq.scanParams.generalParams.suspendTime[0] == 95u &&
+               freq.scanParams.generalParams.numOfFragments[0] == 3u &&
+               freq.scanParams.generalParams.adwellMaxBudget == 300u &&
+               freq.scanParams.channelParams.count == 6);
+        assert((freq.scanParams.channelParams.channelConfig[0].flags & 0xfffffu) == 1u &&
+               (freq.scanParams.channelParams.channelConfig[4].flags & 0xfffffu) == 0u);
+    }
+    // Non-zero start response clears running state immediately.
+    uint64_t failedOwner = 0;
+    assert(scanner.onStartResponse(seq, 1u, failedOwner));
+    assert(failedOwner == 250 && !scanner.isRunning());
+
+    // Mixed directed + wildcard active scan MUST populate both directScan[0] (SSID) and directScan[1] (wildcard)
+    // and set BIT(0)|BIT(1) in active channel flags without USE_ALL_RX_CHAINS or MULTI_SSID.
+    wa::ScanPlan mixed = multi;
+    mixed.count = 1;
+    mixed.wildcard = 1;
+    mixed.targets[0][0] = 4;
+    memcpy(mixed.targets[0] + 1, "Home", 4);
+    pci.writes.clear();
+    assert(scanner.start(260, mixed, bigReg, mac, seq, false, 0, false) == wa::Submission::Accepted);
+    assert(ring.acknowledge(seq));
+    {
+        ScanReqUmacV18 mreq{};
+        memcpy(&mreq, pci.writes[0].bytes.data() + sizeof(CmdHeaderWide), sizeof(mreq));
+        assert(mreq.scanParams.probeParams.directScan[0].len == 4u &&
+               memcmp(mreq.scanParams.probeParams.directScan[0].ssid, "Home", 4) == 0);
+        assert(mreq.scanParams.probeParams.directScan[1].id == 0u &&
+               mreq.scanParams.probeParams.directScan[1].len == 0u);
+        assert((mreq.scanParams.channelParams.channelConfig[0].flags & 0xfffffu) == 3u &&
+               (mreq.scanParams.channelParams.channelConfig[4].flags & 0xfffffu) == 0u);
+        assert((mreq.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) == 0 &&
+               (mreq.scanParams.generalParams.flags & scan_flags_v2::multiSsid) == 0);
+        assert(mreq.scanParams.generalParams.adwellMaxBudget == 100u);
+    }
+    assert(scanner.onStartResponse(seq, 1u, failedOwner) && failedOwner == 260 && !scanner.isRunning());
 
     ring.reset();
     assert(dma.liveCount() == 0);

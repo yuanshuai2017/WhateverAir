@@ -162,6 +162,7 @@ public:
     static constexpr uint32_t rxBufferBytes = 4096;
 
     using DeliveryFn = void (*)(void *ctx, const RxMessage &msg);
+    using CanContinueFn = bool (*)(void *ctx);
 
 private:
     DmaAllocator &dma;
@@ -186,8 +187,9 @@ public:
 
     bool init(uint32_t entries);
     bool restockAll(Pci &pci);
+    bool hasPending() const;
     // Returns number of valid packets delivered, or -1 on hardware/descriptor fault.
-    int poll(Pci &pci, DeliveryFn callback, void *ctx);
+    int poll(Pci &pci, DeliveryFn callback, void *ctx, CanContinueFn canContinue = nullptr);
     void reset();
 
     uint64_t freeBdDma() const { return freeBd.io; }

@@ -251,21 +251,26 @@ void testStationLifecycleAndPersistentMac0() {
     wa::LinkPhy phy = wa::LinkPhy::legacy(wa::ChannelSpec(5, 149, 155, 80));
     phy.mode = wa::PhyMode::He;
     phy.streams = 2;
+    phy.peerRxNss = 2;
+    phy.heMac[2] = 0x04u; // IEEE80211_HE_MAC_CAP2_ACK_EN
     assert(mld.bind(7, wmm, phy));
     assert(mld.isAssociated() && !mld.hasSessionProtection());
-    // Expect PHY(MODIFY 80MHz), MAC(MODIFY isAssoc=1 aid=7 he=1), LINK(MODIFY beaconTiming + heParams +
-    // qosFlags=(UPDATE_EDCA|TGN) + flags=BSS_COLOR_DIS), STA(MODIFY mfp=1 ackEnabled=1 pktExt=7),
-    // TLC_MNG_CONFIG_CMD v6 (HE80), SESSION_PROTECTION_CMD(REMOVE) AFTER MAC isAssoc=1!
+    // Expect PHY(MODIFY 80MHz), MAC(MODIFY isAssoc=1 aid=7 he=1 coexHighPriority),
+    // LINK(MODIFY beaconTiming + heParams + qosFlags=(UPDATE_EDCA|TGN) + flags=BSS_COLOR_DIS),
+    // STA(MODIFY mfp=1 ackEnabled=1 spLength=128 pktExt=7),
+    // TLC_MNG_CONFIG_CMD v6 (20 MHz pre-authorized per Linux mld/tlc.c:540),
+    // SESSION_PROTECTION_CMD(REMOVE) AFTER MAC isAssoc=1!
     assert(pci.cmds.size() == 6);
     assert(mld.lastCommandSeq() == pci.cmds.back().seq);
     PhyContextCmd pc{};
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
     assert(pc.action == uint32_t(CtxtAction::Modify) && pc.ci.width == phy_width::mhz80 &&
            pc.ci.channel == 149 && pc.lmacId == 0u &&
+           pc.sbbBandwidth == phy_width::mhz80 && pc.sbbCtrlChannelLoc == pc.ci.ctrlPos &&
            pc.secondaryCtrlChnlLoc == uint8_t(pc.ci.ctrlPos ^ 0x4u));
     memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
     assert(mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 1 && mc.client.assocId == 7 &&
-           mc.wifiGen.heSupport == 1);
+           mc.wifiGen.heSupport == 1 && (mc.client.dataPolicy & mac_data_policy::coexHighPriority) != 0);
     {
         LinkConfigCmd lcAssoc{};
         memcpy(&lcAssoc, pci.cmds[2].body.data(), sizeof(lcAssoc));
@@ -278,13 +283,13 @@ void testStationLifecycleAndPersistentMac0() {
         StaCfgCmd scAssoc{};
         memcpy(&scAssoc, pci.cmds[3].body.data(), sizeof(scAssoc));
         assert(scAssoc.staId == 0u && scAssoc.assocId == 7u && scAssoc.mfp == 1u &&
-               scAssoc.ackEnabled == 1u && scAssoc.pktExt.qamTh[0][0][0] == 7u);
+               scAssoc.ackEnabled == 1u && scAssoc.spLength == 128u && scAssoc.pktExt.qamTh[0][0][0] == 7u);
         assert(pci.cmds[4].groupId == mld_cmd::grpDataPath && pci.cmds[4].cmd == mld_cmd::tlcConfig &&
                pci.cmds[4].body.size() == sizeof(TlcConfigCmdV6));
         TlcConfigCmdV6 tlc{};
         memcpy(&tlc, pci.cmds[4].body.data(), sizeof(tlc));
         assert(tlc.staMask == 1u && tlc.phyId == 0u && tlc.mode == tlc_mode::he &&
-               tlc.maxChWidth == tlc_cw::mhz80 && tlc.chains == tlc_chains::chainAb);
+               tlc.maxChWidth == tlc_cw::mhz20 && tlc.chains == tlc_chains::chainAb);
         assert(pci.cmds[5].groupId == mld_cmd::grpMacConf &&
                pci.cmds[5].cmd == mld_cmd::sessionProtection);
         SessionProtCmd spRm{};
@@ -294,22 +299,31 @@ void testStationLifecycleAndPersistentMac0() {
     }
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
-    // 4. Install PTK (clears STA mfp=0 per mld/sta.c:481!) and GTK (CCMP-128).
+    // 4. Install PTK (clears STA mfp=0, clears COEX_HIGH_PRIORITY_ENABLE, upgrades TLC to 80 MHz!)
+    //    and GTK (CCMP-128).
     pci.cmds.clear();
     const uint8_t ptk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
     const uint8_t gtk[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
     assert(mld.installKey(false, 0, ptk));
     assert(mld.installKey(true, 1, gtk));
-    assert(pci.cmds.size() == 3);
+    assert(pci.cmds.size() == 5);
     SecKeyCmd sk0{}, sk1{};
     StaCfgCmd scAuth{};
+    MacConfigCmd mcAuth{};
+    TlcConfigCmdV6 tlcAuth{};
     memcpy(&sk0, pci.cmds[0].body.data(), sizeof(sk0));
-    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::staConfig);
-    memcpy(&scAuth, pci.cmds[1].body.data(), sizeof(scAuth));
-    memcpy(&sk1, pci.cmds[2].body.data(), sizeof(sk1));
+    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::macConfig);
+    memcpy(&mcAuth, pci.cmds[1].body.data(), sizeof(mcAuth));
+    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::staConfig);
+    memcpy(&scAuth, pci.cmds[2].body.data(), sizeof(scAuth));
+    assert(pci.cmds[3].groupId == mld_cmd::grpDataPath && pci.cmds[3].cmd == mld_cmd::tlcConfig);
+    memcpy(&tlcAuth, pci.cmds[3].body.data(), sizeof(tlcAuth));
+    memcpy(&sk1, pci.cmds[4].body.data(), sizeof(sk1));
     assert(sk0.action == uint32_t(CtxtAction::Add) && sk0.u.add.keyId == 0 &&
            sk0.u.add.keyFlags == sec_key_flags::cipherCcmp && memcmp(sk0.u.add.key, ptk, 16) == 0);
     assert(scAuth.staId == 0u && scAuth.assocId == 7u && scAuth.mfp == 0u && scAuth.ackEnabled == 1u);
+    assert(mcAuth.client.isAssoc == 1u && (mcAuth.client.dataPolicy & mac_data_policy::coexHighPriority) == 0);
+    assert(tlcAuth.maxChWidth == tlc_cw::mhz80 && tlcAuth.mode == tlc_mode::he);
     assert(sk1.action == uint32_t(CtxtAction::Add) && sk1.u.add.keyId == 1 &&
            sk1.u.add.keyFlags == (sec_key_flags::cipherCcmp | sec_key_flags::mcastKey | sec_key_flags::noTx));
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
@@ -329,7 +343,9 @@ void testStationLifecycleAndPersistentMac0() {
     assert(lc.ac[1].aifsn == 5 && lc.ac[1].fifosMask == (1u << 1));
     assert(ring.acknowledge(pci.cmds[0].seq));
 
-    // 5. Disconnect (clear): must remove keys, STA, LINK, PHY, and reset MAC 0 assoc_id=0 WITHOUT removing MAC 0!
+    // 5. Disconnect (clear): per Linux IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC (mld/mac80211.c:707)
+    //    & live BE200 UMAC 0x20103311, MUST send MAC_CONFIG(MODIFY, is_assoc=0, aid=0) BEFORE
+    //    STA_REMOVE(0), LINK deactivate/remove, and PHY remove — while keeping MAC 0 resident!
     pci.cmds.clear();
     assert(mld.clear());
     assert(mld.hasMac() && !mld.hasLink() && !mld.isAssociated());
@@ -338,26 +354,45 @@ void testStationLifecycleAndPersistentMac0() {
     bool sawStaRemove = false;
     bool sawLinkDeactivate = false;
     bool sawLinkRemove = false;
+    bool sawPhyRemove = false;
     for (const auto &c : pci.cmds) {
         assert(ring.acknowledge(c.seq));
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::macConfig) {
             memcpy(&mc, c.body.data(), sizeof(mc));
             if (mc.action == uint32_t(CtxtAction::Remove)) sawMacRemove = true;
-            if (mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 0 && mc.client.assocId == 0)
+            if (mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 0 && mc.client.assocId == 0) {
+                assert(!sawStaRemove && !sawLinkDeactivate && !sawLinkRemove && !sawPhyRemove &&
+                       "MAC_CONFIG(MODIFY, is_assoc=0) must precede STA/LINK/PHY teardown (UMAC 0x20103311)");
                 sawMacDeassoc = true;
+            }
         }
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::linkConfig) {
             memcpy(&lc, c.body.data(), sizeof(lc));
-            if (lc.action == uint32_t(CtxtAction::Modify) && lc.active == 0) sawLinkDeactivate = true;
+            if (lc.action == uint32_t(CtxtAction::Modify) && lc.active == 0) {
+                assert(sawMacDeassoc && sawStaRemove &&
+                       "LINK_CONFIG deactivate must follow MAC disassoc and STA_REMOVE");
+                sawLinkDeactivate = true;
+            }
             if (lc.action == uint32_t(CtxtAction::Remove) && lc.phyId == 0xffffffffu) {
                 assert(sawLinkDeactivate && "LINK_CONFIG must deactivate before REMOVE");
                 sawLinkRemove = true;
             }
         }
-        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staRemove) sawStaRemove = true;
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staRemove) {
+            assert(sawMacDeassoc && "STA_REMOVE(0) must follow MAC_CONFIG(is_assoc=0) (UMAC 0x20103311)");
+            sawStaRemove = true;
+        }
+        if (c.groupId == mld_cmd::grpLong && c.cmd == mld_cmd::phyContext) {
+            PhyContextCmd pcRm{};
+            memcpy(&pcRm, c.body.data(), sizeof(pcRm));
+            if (pcRm.action == uint32_t(CtxtAction::Remove)) {
+                assert(sawLinkRemove && "PHY_CONTEXT REMOVE must follow LINK_CONFIG REMOVE");
+                sawPhyRemove = true;
+            }
+        }
     }
     assert(!sawMacRemove && "MAC 0 must stay resident across roams/disconnects");
-    assert(sawMacDeassoc && sawStaRemove && sawLinkDeactivate && sawLinkRemove);
+    assert(sawMacDeassoc && sawStaRemove && sawLinkDeactivate && sawLinkRemove && sawPhyRemove);
 
     // 5b. Unassociated abort (prepare -> clear) MUST send SESSION_PROTECTION_CMD(REMOVE) BEFORE
     // deactivating LINK 0 (per mld/link.c:506), and Open AP bind() clears STA mfp=0 immediately.
@@ -435,6 +470,154 @@ void testStationLifecycleAndPersistentMac0() {
     assert(dma.liveCount() == 0);
 }
 
+void testHeVht5GhzParity() {
+    SimDma dma;
+    SimMldPci pci(dma);
+    CommandRing ring(dma, 0);
+    assert(ring.init());
+    pci.attachRing(ring.dmaAddr());
+
+    // 1. Direct buildTlcConfig checks against Linux mld/tlc.c:
+    //    - 1-SS peer still uses full NIC TX chains (chainAb) while htRates[1] == 0
+    //    - VHT 20 MHz masks MCS 9 (~BIT(9))
+    //    - LDPC/STBC flags are derived from peer caps (not unconditionally forced)
+    //    - 160 MHz populates htRates[][1]
+    {
+        wa::LinkPhy vht20 = wa::LinkPhy::legacy(wa::ChannelSpec(5, 36, 36, 20));
+        vht20.mode = wa::PhyMode::Vht;
+        vht20.streams = 1;
+        vht20.peerRxNss = 1;
+        vht20.htCap = 0x0020; // SGI 20 only
+        vht20.vhtCap = 0x00000000; // no LDPC, no STBC, no SGI 80
+        vht20.vhtTxMcs = 0xfffe; // 1-SS MCS 0..9
+        TlcConfigCmdV6 tlc{};
+        assert(buildTlcConfig(1u, 0u, vht20.operating(), vht20, 3839u, tlc));
+        assert(tlc.chains == tlc_chains::chainAb && "chains must reflect NIC valid TX antennas");
+        assert(tlc.flags == 0u && "VHT LDPC/STBC must not be forced when peer lacks them");
+        assert(tlc.sgiChWidthSupp == (1u << tlc_cw::mhz20));
+        assert(tlc.htRates[0][0] == 0x1ffu && "VHT 20 MHz 1-SS must mask out MCS 9");
+        assert(tlc.htRates[1][0] == 0u);
+
+        wa::LinkPhy he160 = wa::LinkPhy::legacy(wa::ChannelSpec(5, 36, 50, 160));
+        he160.mode = wa::PhyMode::He;
+        he160.streams = 2;
+        he160.peerRxNss = 2;
+        he160.heTxMcs = 0xfffa; // 2-SS MCS 0..11
+        he160.hePhy[1] = 0x20u; // LDPC_CODING_IN_PAYLOAD
+        he160.hePhy[2] = 0x08u; // STBC_RX_UNDER_80MHZ (no ABOVE_80MHZ -> STBC off at 160)
+        assert(buildTlcConfig(1u, 0u, he160.operating(), he160, 3839u, tlc));
+        assert(tlc.maxChWidth == tlc_cw::mhz160 && tlc.chains == tlc_chains::chainAb);
+        assert(tlc.flags == tlc_flags::ldpc && "HE 160 MHz STBC requires phy[7] ABOVE_80MHZ");
+        assert(tlc.htRates[0][0] == 0xfffu && tlc.htRates[1][0] == 0xfffu);
+        assert(tlc.htRates[0][1] == 0xfffu && tlc.htRates[1][1] == 0xfffu);
+    }
+
+    // 2. Full 5 GHz HE80 WPA2 lifecycle verifying PhyContext SBB, LinkConfig BSS color & basic rates,
+    //    StaCfg ackEnabled/spLength/A-MPDU/pktExt/htcFlags, and pre-auth 20 MHz -> post-PTK 80 MHz TLC.
+    MldController mld(pci, ring);
+    const wa::MacAddress mac{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x55}};
+    uint16_t seq = 0;
+    assert(mld.openStationMac(mac, seq));
+    assert(ring.acknowledge(seq));
+
+    pci.cmds.clear();
+    wa::Profile ap{};
+    const uint8_t bssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x55};
+    memcpy(ap.bssid, bssid, 6);
+    ap.channel = 149;
+    ap.interval = 100;
+    ap.dtim = 3;
+    ap.capability = 0x411; // ESS | Privacy | shortSlot
+    ap.basicRates = uint16_t((1u << 4) | (1u << 6) | (1u << 8)); // 6, 12, 24 Mbps OFDM
+    ap.protection = wa::Protection::Personal;
+    assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+
+    pci.cmds.clear();
+    wa::Wmm wmm{};
+    wmm.active = true;
+    wa::LinkPhy phy = wa::LinkPhy::legacy(wa::ChannelSpec(5, 149, 155, 80));
+    phy.mode = wa::PhyMode::He;
+    phy.streams = 2;
+    phy.peerRxNss = 2;
+    phy.htMcs[0] = 0xff; phy.htMcs[1] = 0xff;
+    phy.htAmpdu = uint8_t(3u | (5u << 2)); // HT exp=3, spacing=5 (4 us)
+    phy.vhtCap = uint32_t(7u << 23) | 0x0010u; // VHT A-MPDU exp=7, RXLDPC
+    phy.vhtRxMcs = 0xfffa; phy.vhtTxMcs = 0xfffa;
+    phy.heRxMcs = 0xfffa; phy.heTxMcs = 0xfffa;
+    phy.heRtsThres = 512u;
+    phy.heBssColor = 42u; // enabled, color = 42
+    phy.heMac[0] = 0x01u; // HTC_HE
+    phy.heMac[2] = 0x08u; // BSR (NOTE: ACK_EN bit 0x04 NOT set!)
+    phy.heMac[3] = uint8_t(0x02u | (2u << 3)); // OMI_CONTROL + HE max A-MPDU ext=2 -> 7+2=9
+    phy.heMac[4] = 0x04u; // BQR
+    phy.hePhy[1] = 0x20u; // LDPC
+    phy.hePhy[2] = 0x08u; // STBC RX <=80
+    phy.hePhy[9] = uint8_t(2u << 6); // nominal packet padding = 16 us (low=NONE(7), high=BPSK(0))
+    assert(mld.bind(12, wmm, phy));
+
+    PhyContextCmd pc{};
+    memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
+    assert(pc.sbbBandwidth == phy_width::mhz80 && pc.sbbCtrlChannelLoc == pc.ci.ctrlPos);
+
+    MacConfigCmd mc{};
+    memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
+    assert((mc.client.dataPolicy & (1u << 5)) != 0 &&
+           "Unauthorized associated STA must set COEX_HIGH_PRIORITY_ENABLE");
+
+    LinkConfigCmd lc{};
+    memcpy(&lc, pci.cmds[2].body.data(), sizeof(lc));
+    assert(lc.ofdmRates == 0x15u && "LinkConfig must encode AP basicRates (6/12/24M = 0x15)");
+    assert(lc.bssColor == 42u && (lc.flags & link_flags::bssColorDis) == 0 &&
+           "Active HE BSS Color must populate bssColor and leave BSS_COLOR_DIS clear");
+    assert(lc.frameTimeRtsTh == 512u);
+
+    StaCfgCmd sc{};
+    memcpy(&sc, pci.cmds[3].body.data(), sizeof(sc));
+    assert(sc.ackEnabled == 0u && "ackEnabled must be gated on HE_MAC_CAP2_ACK_EN");
+    assert(sc.spLength == 128u && "WMM active STA must set spLength=128");
+    assert(sc.txAmpduMaxSize == 9u && sc.txAmpduSpacing == 5u);
+    assert(sc.pktExt.qamTh[0][0][0] == 7u && sc.pktExt.qamTh[0][0][1] == 0u);
+    assert(sc.htcFlags == ((1u << 0) | (1u << 4) | (1u << 5) | (1u << 6)));
+
+    TlcConfigCmdV6 tlcPreAuth{};
+    memcpy(&tlcPreAuth, pci.cmds[4].body.data(), sizeof(tlcPreAuth));
+    assert(tlcPreAuth.maxChWidth == tlc_cw::mhz20 &&
+           "WPA2 STA TLC must stay 20 MHz until PTK authorization");
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+
+    // Install PTK -> clears mfp=0, clears COEX_HIGH_PRIORITY_ENABLE, upgrades TLC to 80 MHz!
+    pci.cmds.clear();
+    const uint8_t ptk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    assert(mld.installKey(false, 0, ptk));
+    bool sawStaMfp0 = false, sawMacCoexCleared = false, sawTlc80 = false;
+    for (const auto &c : pci.cmds) {
+        assert(ring.acknowledge(c.seq));
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staConfig) {
+            StaCfgCmd s2{}; memcpy(&s2, c.body.data(), sizeof(s2));
+            if (s2.mfp == 0u) sawStaMfp0 = true;
+        }
+        if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::macConfig) {
+            MacConfigCmd m2{}; memcpy(&m2, c.body.data(), sizeof(m2));
+            if (m2.client.isAssoc == 1u && (m2.client.dataPolicy & (1u << 5)) == 0)
+                sawMacCoexCleared = true;
+        }
+        if (c.groupId == mld_cmd::grpDataPath && c.cmd == mld_cmd::tlcConfig) {
+            TlcConfigCmdV6 t2{}; memcpy(&t2, c.body.data(), sizeof(t2));
+            if (t2.maxChWidth == tlc_cw::mhz80 && t2.mode == tlc_mode::he &&
+                t2.flags == (tlc_flags::ldpc | tlc_flags::stbc))
+                sawTlc80 = true;
+        }
+    }
+    assert(sawStaMfp0 && sawMacCoexCleared && sawTlc80);
+
+    pci.cmds.clear();
+    assert(mld.closeStationMac());
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+    ring.reset();
+    assert(dma.liveCount() == 0);
+}
+
 void testNegativeGuards() {
     SimDma dma;
     SimMldPci pci(dma);
@@ -465,6 +648,7 @@ void testNegativeGuards() {
 int main() {
     testChannelEncoding();
     testStationLifecycleAndPersistentMac0();
+    testHeVht5GhzParity();
     testNegativeGuards();
     printf("BE200 c110 MLD control commands & persistent MAC 0 simulation passed\n");
     return 0;

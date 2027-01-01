@@ -40,6 +40,7 @@ constexpr uint8_t sessionProtNotif = 0xfb;   // grpMacConf notification, SESSION
 
 constexpr uint8_t rfhQueueConfig = 0x0d;     // grpDataPath, RFH_QUEUE_CONFIG_CMD (4 B)
 constexpr uint8_t tlcConfig = 0x0f;          // grpDataPath, TLC_MNG_CONFIG_CMD (v6, 44 B)
+constexpr uint8_t rxBaidConfig = 0x16;       // grpDataPath, RX_BAID_ALLOCATION_CONFIG_CMD (v2, 16 B)
 constexpr uint8_t scdQueueConfig = 0x17;     // grpDataPath, SCD_QUEUE_CONFIG_CMD (36 B)
 constexpr uint8_t secKey = 0x18;             // grpDataPath, SEC_KEY_CMD (80 B)
 
@@ -52,6 +53,14 @@ constexpr uint32_t add = 0;
 constexpr uint32_t remove = 1;
 constexpr uint32_t modify = 2;
 } // namespace scd_queue_op
+
+namespace rx_baid_action {
+constexpr uint32_t add = 0;
+constexpr uint32_t modify = 1;
+constexpr uint32_t remove = 2;
+} // namespace rx_baid_action
+
+constexpr uint32_t maxRxBaid = 32u; // IWL_MAX_BAID (fw/api/datapath.h:494)
 
 namespace txq_tid {
 constexpr uint8_t be = 0;
@@ -82,6 +91,25 @@ constexpr uint32_t acceptGrp = 1u << 2;
 constexpr uint32_t acceptBeacon = 1u << 3;
 constexpr uint32_t acceptBcastProbeResp = 1u << 4;
 } // namespace mac_filter
+
+// Verified against Linux fw/api/mac.h:142-149 (enum iwl_mac_data_policy).
+namespace mac_data_policy {
+constexpr uint16_t coexHighPriority = 1u << 5; // COEX_HIGH_PRIORITY_ENABLE
+} // namespace mac_data_policy
+
+// Verified against Linux fw/api/mac.h:427-436 (enum iwl_he_pkt_ext_constellations).
+namespace he_pkt_ext {
+constexpr uint8_t bpsk = 0u;
+constexpr uint8_t none = 7u;
+} // namespace he_pkt_ext
+
+// Verified against Linux fw/api/mac.h:548-554 (enum iwl_he_htc_flags).
+namespace he_htc_flags {
+constexpr uint32_t support = 1u << 0; // IWL_HE_HTC_SUPPORT
+constexpr uint32_t bsrSupp = 1u << 4; // IWL_HE_HTC_BSR_SUPP
+constexpr uint32_t omiSupp = 1u << 5; // IWL_HE_HTC_OMI_SUPP
+constexpr uint32_t bqrSupp = 1u << 6; // IWL_HE_HTC_BQR_SUPP
+} // namespace he_htc_flags
 
 namespace link_modify {
 constexpr uint32_t active = 1u << 0;
@@ -519,6 +547,30 @@ struct __attribute__((packed)) TxQueueCfgRsp {
 };
 static_assert(sizeof(TxQueueCfgRsp) == 8);
 
+// Verified against Linux fw/api/datapath.h (struct iwl_rx_baid_cfg_cmd v2 & iwl_rx_baid_cfg_resp).
+struct __attribute__((packed)) RxBaidCfgCmdV2 {
+    uint32_t action;
+    union {
+        struct __attribute__((packed)) {
+            uint32_t staIdMask;
+            uint8_t tid;
+            uint8_t reserved[3];
+            uint16_t ssn;
+            uint16_t winSize;
+        } alloc;
+        struct __attribute__((packed)) {
+            uint32_t staIdMask;
+            uint32_t tid;
+        } remove;
+    } u;
+};
+static_assert(sizeof(RxBaidCfgCmdV2) == 16);
+
+struct __attribute__((packed)) RxBaidCfgRsp {
+    uint32_t baid;
+};
+static_assert(sizeof(RxBaidCfgRsp) == 4);
+
 struct __attribute__((packed)) SecKeyCmd {
     uint32_t action;
     union {
@@ -546,7 +598,7 @@ bool encodeChannelInfo(ChannelSpec spec, FwChannelInfo &out);
 
 // Populate TLC_MNG_CONFIG_CMD v6 for a station/peer LinkPhy on the given STA mask and PHY ID.
 bool buildTlcConfig(uint32_t staMask, uint32_t phyId, ChannelSpec fallbackCh, const LinkPhy &phy,
-                    uint16_t maxMpduLen, TlcConfigCmdV6 &out);
+                    uint16_t maxMpduLen, TlcConfigCmdV6 &out, bool authorized = true);
 
 // Manages BE200 MLD station control contexts (persistent MAC 0, PHY 0, LINK 0, AP STA 0, CCMP keys).
 class MldController {
@@ -559,10 +611,14 @@ class MldController {
     LinkPhy activePhy{};
     uint16_t assocId = 0;
     uint16_t beaconInterval = 100;
+    uint16_t basicRates = 0;
     uint16_t lastSeq = 0;
     uint8_t dtimPeriod = 1;
     bool shortSlot = true;
+    bool shortPreamble = false;
+    bool wmmActive = false;
     bool secureAp = false;
+    bool authorized = false;
     bool staMfp = false;
     bool linkTgn = false;
     bool sessionProtActive = false;
@@ -574,12 +630,12 @@ class MldController {
     bool ptkInstalled = false;
     uint8_t gtkMask = 0;
 
-    bool sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool heEnabled, uint16_t &seq);
+    bool sendMac(CtxtAction action, bool isAssoc, bool isAuth, uint16_t aid, bool heEnabled, uint16_t &seq);
     bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
     bool sendLink(CtxtAction action, bool active, uint32_t modifyMask, const Wmm *wmm,
-                  bool tgn, bool heEnabled, uint16_t &seq);
-    bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, bool mfp, uint16_t &seq);
-    bool sendTlc(const LinkPhy &phy, uint16_t &seq);
+                  const LinkPhy *phy, uint16_t &seq);
+    bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, bool mfp, bool wmm, uint16_t &seq);
+    bool sendTlc(const LinkPhy &phy, bool isAuth, uint16_t &seq);
     bool sendSessionProt(CtxtAction action, uint32_t durationTu, uint16_t &seq);
 
 public:
@@ -603,17 +659,22 @@ public:
     bool installKey(bool group, uint8_t slot, const uint8_t *key16);
     // Process firmware SESSION_PROTECTION_NOTIF (0x03/0xfb).
     void onSessionProtNotif(const SessionProtNotif &notif);
-    // Disconnect from AP: cancel session protection, tear down keys, STA 0, LINK 0, PHY 0, keep MAC 0.
-    bool clear();
+    // Disassociate MAC 0 (cancel session protection, remove keys, MAC_CONFIG is_assoc=0)
+    // BEFORE flushing/removing TXQs and STA 0 (Linux IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC).
+    bool disassociate(bool *submitted = nullptr);
+    // Disconnect from AP: ensure disassociated, tear down STA 0, LINK 0, PHY 0, keep MAC 0.
+    bool clear(bool *submitted = nullptr);
     // Shutdown: disconnect if needed and remove MAC 0.
-    bool closeStationMac();
+    bool closeStationMac(bool *submitted = nullptr);
 
     bool hasMac() const { return macInstalled; }
     bool hasLink() const { return linkInstalled; }
+    bool hasSta() const { return staInstalled; }
     bool isAssociated() const { return associated; }
     bool hasSessionProtection() const { return sessionProtActive; }
     uint16_t lastCommandSeq() const { return lastSeq; }
     const MacAddress &stationMac() const { return localMac; }
+    const MacAddress &apAddress() const { return apBssid; }
     ChannelSpec channel() const { return activeChannel; }
 };
 

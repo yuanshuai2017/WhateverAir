@@ -35,6 +35,57 @@ uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len) {
     return (hdr <= len) ? hdr : 0u;
 }
 
+bool decodeTxRate(uint32_t rateNFlags, TxRate &out) {
+    out = {};
+    const uint32_t mod = rateNFlags & rate_v2::modTypeMask;
+    if (mod == rate_v2::modCck) {
+        static constexpr uint8_t cckRates[4] = {2, 4, 11, 22};
+        const uint32_t idx = rateNFlags & 0x7u;
+        if (idx >= 4u) return false;
+        out = {PhyMode::Legacy, 0, 0, 20, 0, cckRates[idx]};
+        return out.mbps() != 0;
+    }
+    if (mod == rate_v2::modOfdm) {
+        static constexpr uint8_t ofdmRates[8] = {12, 18, 24, 36, 48, 72, 96, 108};
+        const uint32_t idx = rateNFlags & 0x7u;
+        out = {PhyMode::Legacy, 0, 0, 20, 0, ofdmRates[idx]};
+        return out.mbps() != 0;
+    }
+
+    const uint32_t bwCode = (rateNFlags & rate_v2::chanWidthMask) >> rate_v2::chanWidthPos;
+    if (bwCode > 3u) return false;
+    const uint8_t widthMHz = uint8_t(20u << bwCode);
+    const uint8_t streams = (rateNFlags & rate_v2::nssMskV3) ? 2u : 1u;
+
+    if (mod == rate_v2::modHt) {
+        const uint8_t mcs = uint8_t(((rateNFlags & rate_v2::nssMskV3) >> 2) | (rateNFlags & 0x7u));
+        const uint16_t giNs = (rateNFlags & rate_v2::sgiMask) ? 400u : 800u;
+        out = {PhyMode::Ht, mcs, streams, widthMHz, giNs, 0};
+        return out.mbps() != 0;
+    }
+    if (mod == rate_v2::modVht) {
+        const uint8_t mcs = uint8_t(rateNFlags & 0x1fu);
+        const uint16_t giNs = (rateNFlags & rate_v2::sgiMask) ? 400u : 800u;
+        out = {PhyMode::Vht, mcs, streams, widthMHz, giNs, 0};
+        return out.mbps() != 0;
+    }
+    if (mod == rate_v2::modHe) {
+        // Compute full-width HE SU rates only (skip EXT_SU/MU/TRIG and 106-tone RU).
+        const uint32_t heType = (rateNFlags & rate_v2::heTypeMask) >> rate_v2::heTypePos;
+        if (heType != 0u || (rateNFlags & rate_v2::he106TMask) != 0u) return false;
+        const uint32_t giLtf = (rateNFlags & rate_v2::heGiLtfMask) >> rate_v2::heGiLtfPos;
+        uint16_t giNs = 0;
+        if (giLtf == 0u || giLtf == 1u || giLtf == 4u) giNs = 800u;
+        else if (giLtf == 2u) giNs = 1600u;
+        else if (giLtf == 3u) giNs = 3200u;
+        else return false;
+        const uint8_t mcs = uint8_t(rateNFlags & 0x1fu);
+        out = {PhyMode::He, mcs, streams, widthMHz, giNs, 0};
+        return out.mbps() != 0;
+    }
+    return false;
+}
+
 bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
                   Gp2RxClock &clock, DecodedRxMpdu &out) {
     out = {};
@@ -79,7 +130,14 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
     out.channel = desc.channel;
     out.signalDbm = decodeRssi(desc.energyA, desc.energyB);
     out.staId = uint8_t((desc.status & rx_status::staIdMask) >> 24);
+    out.reorderBaid = uint8_t((desc.reorderData & rx_status::reorderBaidMask) >> rx_status::reorderBaidShift);
+    out.reorderSn = uint16_t((desc.reorderData & rx_status::reorderSnMask) >> rx_status::reorderSnShift);
+    out.reorderNssn = uint16_t(desc.reorderData & rx_status::reorderNssnMask);
     out.duplicate = (desc.status & rx_status::duplicate) != 0;
+    out.reorderOldSn = (desc.reorderData & rx_status::reorderOldSn) != 0;
+    out.amsdu = (desc.macFlags2 & rx_status::mflg2Amsdu) != 0;
+    out.amsduLast = (desc.amsduInfo & rx_status::amsduLastSubframe) != 0;
+    out.ampdu = (desc.phyInfo & rx_status::phyInfoAmpdu) != 0;
 
     const uint32_t secType = desc.status & rx_status::secMask;
     if (secType == rx_status::secCcm) {

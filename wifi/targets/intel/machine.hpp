@@ -89,6 +89,9 @@ class Machine final : private RadioBackend
     bz::TxQueue txQueue;          // Station STA 0, TID 15 (Mgmt / EAPOL / non-QoS)
     bz::TxQueue dataTxQueue[4];   // Station STA 0, WMM QoS Data queues (admitted BE/BK/VI/VO TIDs)
     uint8_t dataTxTid[4]{0, 1, 5, 6};
+    uint8_t rxBaMask = 0;         // Active Station STA 0 RX BA TIDs allocated in firmware
+    uint8_t rxBaBaid[8]{};        // Firmware BAID per active Station RX TID (< 32)
+    uint16_t rxBaNssn[8]{};       // Last firmware NSSN tracked per active Station RX TID
     bz::Boot boot;
     bz::PnvmLoader pnvm;
     bz::MldController mld;
@@ -130,11 +133,13 @@ class Machine final : private RadioBackend
     uint16_t bootCmdSeq = 0;
     bool fragmentedPnvm = true;
     bool rxRestocked = false;
+    bool rxBlocked = false;
     bool aliveIrqSeen = false;
     bool initCompleteSeen = false;
     bool fwConfigSent = false;
     bool ready = false;
     bool faulted = false;
+    const char *faultReason = nullptr;
     bool syncCmdWaiting = false;
     bool syncCmdDone = false;
     uint16_t syncCmdSeq = 0;
@@ -143,7 +148,12 @@ class Machine final : private RadioBackend
     uint8_t rxPlainBuf[bz::RxRing::rxBufferBytes]{};
 
     static void rxEntry(void *ctx, const bz::RxMessage &msg);
+    static bool rxContinueEntry(void *ctx);
     static void txReclaimEntry(void *ctx, Ticket ticket, TxResult result);
+    void markFault(const char *tag) {
+        if (!faultReason) faultReason = tag;
+        faulted = true;
+    }
     void handleRx(const bz::RxMessage &msg);
     bz::TxQueue *findTxQueueById(uint32_t fwQueueId);
     bool sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t reqLen,
@@ -153,6 +163,10 @@ class Machine final : private RadioBackend
     bool allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool flushStaTxqs(uint32_t staId);
+    bool clearStationRxBa();
+    bool teardownStation(bool reclaimPending);
+    void deliverSyntheticBar(uint8_t tid, uint16_t nssn);
+    bool isStationTxQueue(const bz::TxQueue *q) const;
     bool awaitingBootRsp() const;
     bool submitBootStep(BootPhase nextPhase);
 #ifdef WA_AWDL
@@ -167,6 +181,17 @@ class Machine final : private RadioBackend
     bool bind(uint16_t aid, const Wmm &params, const LinkPhy &phy) override;
     bool contention(const Wmm &params) override;
     bool install(bool group, uint8_t slot, const uint8_t *key) override;
+    Setting hostAgreement(const Agreement &agreement, bool enable) override;
+    bool canAcceptData(Flow f) const override {
+        if (!ready || faulted || !mld.isAssociated()) return false;
+        if (f.path.interface != Interface::Station) return true;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (dataTxQueue[i].isActive() && dataTxTid[i] == f.path.tid) {
+                return dataTxQueue[i].pending() + 4u < bz::TxQueue::capacity;
+            }
+        }
+        return txQueue.isActive() && txQueue.pending() + 4u < bz::TxQueue::capacity;
+    }
     Offer send(Ticket t, uint64_t now, ChannelSpec ch, const uint8_t *bytes, unsigned n) override;
     bool empty() const override {
         if (!txQueue.empty()) return false;
@@ -182,6 +207,10 @@ class Machine final : private RadioBackend
     bool changeAddress(const MacAddress &previous, const MacAddress &next) override;
     bool subscribe(Signal signal) override;
     uint64_t nextPollUs() const override {
+        if (rxRestocked && rxRing.hasPending()) {
+            if (!rxBlocked) return 0;
+            return polledUs < UINT64_MAX - 1000u ? polledUs + 1000u : UINT64_MAX;
+        }
 #ifdef WA_AWDL
         if (directVisit.id && !visitRestored &&
             ((!rocPending && !rocActive && !visitTuned.primary) ||
@@ -189,12 +218,17 @@ class Machine final : private RadioBackend
             return 0;
         }
 #endif
-        return irqActive ? UINT64_MAX : 4000u;
+        return irqActive ? UINT64_MAX
+                         : (polledUs < UINT64_MAX - 4000u ? polledUs + 4000u : UINT64_MAX);
     }
     bool poll(uint64_t now) override;
     bool progress(uint64_t now) override;
     Submission startScan(const ScanWork &work) override;
     bool cancelScan(uint64_t id) override;
+#ifdef WA_AWDL
+    uint64_t latestScanResumeUs(const ScanPlan &plan, const ScanSchedule &schedule,
+                                uint32_t cursor) const override;
+#endif
 
 #ifdef WA_AWDL
     // DiscoveryPort / VisitPort / DirectPort overrides (BE200 Linux iwlmld ROC_CMD + AUX_STA 11).
@@ -265,6 +299,7 @@ public:
 
     bool isReady() const { return ready && !faulted; }
     bool isFaulted() const { return faulted; }
+    const char *faultTag() const { return faultReason; }
     bool isMsix() const { return useMsix; }
     bool isIrqActive() const { return irqActive; }
     BootPhase bootStage() const { return bootPhase; }

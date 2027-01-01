@@ -97,6 +97,8 @@ public:
     uint32_t intMaskAtKick = 0;
     uint32_t msixHwMaskAtKick = 0;
     uint32_t msixFhMaskAtKick = 0;
+    bool msixAutomaskClearedBeforeKick = false;
+    bool msixAutomaskCleared = false;
 
     SimBe200Pci() {
         regs[csr::hwRev / 4] = hwRevVal;
@@ -181,8 +183,11 @@ public:
                 intMaskAtKick = regs[csr::intMask / 4];
                 msixHwMaskAtKick = regs[csr::msixHwIntMaskAd / 4];
                 msixFhMaskAtKick = regs[csr::msixFhIntMaskAd / 4];
+                msixAutomaskClearedBeforeKick = msixAutomaskCleared;
                 kickSeen = true;
             }
+        } else if (offset == csr::msixBase + 0x810u) {
+            if (value != 0) msixAutomaskCleared = true;
         } else if (offset == csr::mboxSet) {
             if (value & csr::mboxOsAlive) osAliveSeen = true;
         } else if (offset == csr::hbusTargPrphWaddr) {
@@ -369,6 +374,8 @@ void testHappyBootAndAlive() {
         Boot bootMsix(pciMsix, dmaMsix);
         assert(bootMsix.start(sample.imgs, sample.rings, true) == BootStatus::Ok);
         assert(pciMsix.uregChickWrittenBeforeKick && pciMsix.lastUregChick == csr::uregChickMsixEnable);
+        assert(pciMsix.msixAutomaskClearedBeforeKick &&
+               "MSI-X boot must clear CSR_MSIX_AUTOMASK_ST_AD before kick");
         assert(pciMsix.msixHwMaskAtKick == ~csr::msixHwAliveBit);
         assert(pciMsix.msixFhMaskAtKick == ~csr::msixFhInitMask);
         assert(pciMsix.reg(csr::msixRxIvarAdReg) == 0x80u);

@@ -32,6 +32,8 @@ static_assert(sizeof(ScanConfigV5) == 12);
 namespace scan_flags_v2 {
 constexpr uint16_t passAll = 1u << 1;
 constexpr uint16_t ntfyIterComplete = 1u << 2;
+constexpr uint16_t fragmentedLmac1 = 1u << 3;
+constexpr uint16_t useAllRxChains = 1u << 6;
 constexpr uint16_t adaptiveDwell = 1u << 7;
 constexpr uint16_t multiSsid = 1u << 10;
 constexpr uint16_t forcePassive = 1u << 11;
@@ -167,6 +169,10 @@ struct __attribute__((packed)) ScanCompleteUmac {
 };
 static_assert(sizeof(ScanCompleteUmac) == 16);
 
+// Estimate remaining sliced scan duration in microseconds from cursor (for AWDL arbitration).
+uint64_t remainingScanUs(const ScanPlan &plan, const Region &region, uint32_t cursor,
+                         uint32_t minHomeUs);
+
 // Drives BE200 c110 UMAC scan lifecycle (SCAN_REQ_UMAC v18, SCAN_ABORT_UMAC v1, SCAN_COMPLETE_UMAC).
 class UmacScanner {
     Pci &pci;
@@ -174,6 +180,9 @@ class UmacScanner {
     ScanReqUmacV18 reqBuf{};
     uint64_t activeOwner = 0;
     uint32_t activeUid = 0;
+    uint32_t nextSliceCursor = 0;
+    uint16_t startCmdSeq = 0;
+    bool startAckPending = false;
     bool running = false;
     bool cancelling = false;
 
@@ -183,14 +192,18 @@ public:
     UmacScanner &operator=(const UmacScanner &) = delete;
 
     Submission start(uint64_t ownerId, const ScanPlan &plan, const Region &region,
-                     const MacAddress &localMac, uint16_t &outSeq);
+                     const MacAddress &localMac, uint16_t &outSeq,
+                     bool linked = false, uint32_t cursor = 0, bool sliced = false);
+    bool onStartResponse(uint16_t seq, uint32_t status, uint64_t &outFailedOwner);
     bool cancel(uint16_t &outSeq);
-    bool completeNotification(const RxMessage &msg, uint64_t &outOwnerId, bool &outAborted);
+    bool completeNotification(const RxMessage &msg, uint64_t &outOwnerId, bool &outAborted,
+                              uint32_t *outNextCursor = nullptr);
     void reset();
 
     bool isRunning() const { return running; }
     uint64_t owner() const { return activeOwner; }
     uint32_t uid() const { return activeUid; }
+    uint32_t nextCursor() const { return nextSliceCursor; }
 };
 
 } // namespace wa::intel::bz
