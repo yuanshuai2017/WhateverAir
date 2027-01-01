@@ -409,7 +409,34 @@ void testFullPhase1Pipeline() {
     assert(memcmp(reassembled.data() + sizeof(bigHdr), bigBody, sizeof(bigBody)) == 0);
     assert(cmdRing.acknowledge(bigSeq));
 
-    // 5. parseRxPacket must reject FH_RSCSR_FRAME_INVALID (0x55550000).
+    // 5. Verify CommandRing 16-bit HBUS_TARG_WRPTR wraparound (cfg/bz.c:23 max_tfd_queue_size=65536):
+    //    Crossing capacity=128 (slot 127 -> nextWrite=128, NOT 0!) and 255 -> 256 must never wrap early.
+    for (uint32_t targetPtr = cmdRing.writeIndex(); targetPtr < 260u; ++targetPtr) {
+        const uint8_t ping[4] = {uint8_t(targetPtr & 0xffu), 0x55, 0xaa, 0x01};
+        uint16_t pseq = 0;
+        assert(cmdRing.submit(pci, 0x03, 0x0b, 0, ping, sizeof(ping), pseq));
+        assert(pseq == uint16_t(targetPtr & 0xffu));
+        const uint32_t expectWr = (targetPtr + 1u) & 0xffffu;
+        assert(pci.lastTxWrptr == csr::hbusWrptrTx(0, expectWr));
+        assert(cmdRing.writeIndex() == expectWr);
+        // Verify TFD landed at ring slot (targetPtr & (capacity - 1)).
+        const uint32_t slot = targetPtr & (CommandRing::capacity - 1u);
+        const auto *ringBase = dma.lookupMut(ci.mtrBaseAddr, CommandRing::capacity * sizeof(TfhTfd));
+        TfhTfd ptfd{};
+        memcpy(&ptfd, ringBase + slot * sizeof(TfhTfd), sizeof(ptfd));
+        assert(ptfd.numTbs == 1 && ptfd.tbs[0].len == sizeof(CmdHeaderWide) + sizeof(ping));
+        const uint8_t *pbuf = dma.lookupMut(ptfd.tbs[0].addr, ptfd.tbs[0].len);
+        CmdHeaderWide phdr{};
+        memcpy(&phdr, pbuf, sizeof(phdr));
+        assert(phdr.sequence == pseq);
+        assert(pbuf[sizeof(phdr)] == uint8_t(targetPtr & 0xffu));
+        // Wrong sequence must be rejected; matching sequence clears slot.
+        assert(!cmdRing.acknowledge(uint16_t(pseq ^ 0x80u)));
+        assert(cmdRing.acknowledge(pseq));
+        assert(cmdRing.pending() == 0);
+    }
+
+    // 6. parseRxPacket must reject FH_RSCSR_FRAME_INVALID (0x55550000).
     uint8_t invalidPkt[16]{};
     const uint32_t sentinel = rxFrameInvalid;
     memcpy(invalidPkt, &sentinel, 4);

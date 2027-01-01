@@ -121,10 +121,11 @@ public:
     uint32_t dmaSize() const { return totalSize; }
 };
 
-// Gen3 TFH Host Command TX ring (queue 0, 128 x 256 B TFDs).
+// Gen3 TFH Host Command TX ring (queue 0, 128 x 256 B TFDs, 16-bit HW write pointer per cfg/bz.c:23).
 class CommandRing {
 public:
     static constexpr uint32_t capacity = 128;
+    static constexpr uint32_t ptrMask = 0xffffu; // max_tfd_queue_size - 1 (65536 - 1)
     static constexpr uint32_t maxPayloadBytes = 4096 - firstTbAlign - sizeof(CmdHeaderWide);
 
 private:
@@ -133,6 +134,7 @@ private:
     DmaBlock tfdRing{};
     DmaBlock payloads[capacity]{};
     bool inFlight[capacity]{};
+    uint16_t inFlightSeq[capacity]{};
     uint32_t writePtr = 0;
     uint32_t pendingCount = 0;
     bool allocated = false;

@@ -163,6 +163,7 @@ bool CommandRing::init() {
             return false;
         }
         inFlight[i] = false;
+        inFlightSeq[i] = 0;
     }
     writePtr = 0;
     pendingCount = 0;
@@ -174,6 +175,7 @@ void CommandRing::reset() {
     for (uint32_t i = 0; i < capacity; ++i) {
         dma.free(payloads[i]);
         inFlight[i] = false;
+        inFlightSeq[i] = 0;
     }
     dma.free(tfdRing);
     writePtr = 0;
@@ -183,12 +185,15 @@ void CommandRing::reset() {
 
 bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version,
                          const uint8_t *payload, uint16_t payloadLen, uint16_t &outSeq) {
-    if (!allocated || pendingCount >= capacity || payloadLen > maxPayloadBytes ||
-        (payloadLen > 0 && !payload) || inFlight[writePtr]) {
+    // Verified against Linux cfg/bz.c:23 & pcie/internal.h:744,789 & pcie/tx-gen2.c:714,1230,1336:
+    // BZ max_tfd_queue_size is 65536 (16-bit write_ptr written to HBUS_TARG_WRPTR), while TFD ring
+    // indexing uses write_ptr & (capacity - 1) and sequence encodes INDEX_TO_SEQ(write_ptr).
+    const uint32_t slot = writePtr & (capacity - 1u);
+    if (!allocated || pendingCount >= capacity - 1u || payloadLen > maxPayloadBytes ||
+        (payloadLen > 0 && !payload) || inFlight[slot]) {
         return false;
     }
-    const uint32_t slot = writePtr;
-    const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
+    const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (writePtr & 0xffu));
 
     // Verified against Linux iwl-trans.c:361-364, pcie/internal.h:264-273 & pcie/tx-gen2.c:1165,1223-1299:
     // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide, rewrites legacy group 0x00 to
@@ -221,12 +226,13 @@ bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version
     }
     __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
 
-    const uint32_t nextWrite = (slot + 1u) % capacity;
+    const uint32_t nextWrite = (writePtr + 1u) & ptrMask;
     if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrTx(queueId, nextWrite))) {
         return false;
     }
 
     inFlight[slot] = true;
+    inFlightSeq[slot] = seq;
     writePtr = nextWrite;
     ++pendingCount;
     outSeq = seq;
@@ -236,9 +242,10 @@ bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version
 bool CommandRing::acknowledge(uint16_t sequence) {
     if (!allocated || (sequence & seqRxNotificationBit)) return false;
     const uint32_t q = (sequence >> 8) & 0x1fu;
-    const uint32_t slot = sequence & 0xffu;
-    if (q != queueId || slot >= capacity || !inFlight[slot]) return false;
+    const uint32_t slot = (sequence & 0xffu) & (capacity - 1u);
+    if (q != queueId || !inFlight[slot] || inFlightSeq[slot] != sequence) return false;
     inFlight[slot] = false;
+    inFlightSeq[slot] = 0;
     --pendingCount;
     return true;
 }

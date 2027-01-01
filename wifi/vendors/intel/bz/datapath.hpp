@@ -249,10 +249,12 @@ uint16_t dot11HeaderLen(const uint8_t *frame, uint16_t len);
 bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
                   Gp2RxClock &clock, DecodedRxMpdu &out);
 
-// Gen3 TFH data/management TVQM TX queue (256 slots x 256 B TFD + 8 KiB BZ byte-count table).
+// Gen3 TFH data/management TVQM TX queue (256 slots x 256 B TFD + 8 KiB BZ byte-count table,
+// 16-bit HW write/read pointers per Linux cfg/bz.c:23 max_tfd_queue_size = 65536).
 class TxQueue {
 public:
     static constexpr uint32_t capacity = 256;
+    static constexpr uint32_t ptrMask = 0xffffu;
     static constexpr uint32_t bcTblEntries = 4096;
     static constexpr uint32_t bcTblBytes = bcTblEntries * sizeof(uint16_t);
     static constexpr uint32_t maxFrameBytes = 4096 - firstTbAlign - sizeof(CmdHeader) - sizeof(TxCmdV12);
@@ -287,14 +289,15 @@ public:
     void reset();
     Offer submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
                  uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp = 0);
-    bool complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult);
-    uint32_t reclaimUpTo(uint32_t nextReadIdx, TxResult defaultResult,
+    uint32_t complete(const RxMessage &msg, void (*cb)(void *, Ticket, TxResult), void *ctx);
+    uint32_t reclaimUpTo(uint32_t nextReadPtr, TxResult defaultResult,
                          void (*cb)(void *, Ticket, TxResult), void *ctx);
     uint32_t reclaimAll(TxResult result, void (*cb)(void *, Ticket, TxResult), void *ctx);
 
     uint64_t dmaAddr() const { return tfdRing.io; }
     uint64_t bcTblDma() const { return bcTbl.io; }
     uint32_t id() const { return queueId; }
+    uint32_t writeIndex() const { return writePtr; }
     bool isActive() const { return active; }
     uint32_t pending() const { return pendingCount; }
     bool empty() const { return pendingCount == 0; }

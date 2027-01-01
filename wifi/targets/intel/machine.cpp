@@ -504,24 +504,13 @@ void Machine::handleRx(const bz::RxMessage &msg) {
     }
 
     if (msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::data_cmd::txCmd) {
-        Ticket ticket{};
-        TxResult result = TxResult::Failed;
-        if (txQueue.complete(msg, ticket, result)) {
-            session.completed(ticket, result);
-            return;
-        }
-        for (auto &q : dataTxQueue) {
-            if (q.complete(msg, ticket, result)) {
-                session.completed(ticket, result);
-                return;
+        if (msg.payload && msg.payloadLen >= sizeof(bz::TxRespV9)) {
+            bz::TxRespV9 rsp{};
+            __builtin_memcpy(&rsp, msg.payload, sizeof(rsp));
+            if (auto *q = findTxQueueById(rsp.txQueue)) {
+                q->complete(msg, &Machine::txReclaimEntry, this);
             }
         }
-#ifdef WA_AWDL
-        if (directAuxQueue.complete(msg, ticket, result)) {
-            session.completed(ticket, result);
-            return;
-        }
-#endif
         return;
     }
 

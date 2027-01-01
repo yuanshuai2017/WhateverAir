@@ -93,10 +93,11 @@ public:
             const uint32_t nextWrite = value & 0xffffu;
             assert(q == 0);
             while (lastWrite != nextWrite) {
+                const uint32_t slot = lastWrite & (CommandRing::capacity - 1u);
                 const auto *tfdBytes = dma.lookup(cmdRingDma, CommandRing::capacity * sizeof(TfhTfd));
                 assert(tfdBytes != nullptr);
                 TfhTfd tfd{};
-                memcpy(&tfd, tfdBytes + lastWrite * sizeof(TfhTfd), sizeof(tfd));
+                memcpy(&tfd, tfdBytes + slot * sizeof(TfhTfd), sizeof(tfd));
                 assert(tfd.numTbs >= 1 && tfd.numTbs <= 2);
                 assert(tfd.tbs[0].len >= sizeof(CmdHeaderWide) && tfd.tbs[0].len <= 20u);
                 std::vector<uint8_t> combined;
@@ -112,7 +113,7 @@ public:
                 RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
                 rec.body.assign(combined.begin() + sizeof(wh), combined.end());
                 cmds.push_back(rec);
-                lastWrite = (lastWrite + 1u) % CommandRing::capacity;
+                lastWrite = (lastWrite + 1u) & 0xffffu;
             }
         }
         return true;

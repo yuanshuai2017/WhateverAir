@@ -160,7 +160,7 @@ bool TxQueue::init() {
 void TxQueue::activate(uint32_t fwQueueId, uint32_t initialWritePtr) {
     if (!allocated || !fwQueueId) return;
     queueId = fwQueueId;
-    writePtr = initialWritePtr & (capacity - 1u);
+    writePtr = initialWritePtr & ptrMask;
     readPtr = writePtr;
     pendingCount = 0;
     for (auto &s : slots) s = {};
@@ -200,10 +200,11 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     if (!hdrLen || (hdrLen & 1u) != 0u) return Offer::Drop;
     const uint32_t pad = (hdrLen % 4u) ? 2u : 0u;
     if (uint32_t(frameLen) + pad > maxFrameBytes) return Offer::Drop;
+    const uint32_t slot = writePtr & (capacity - 1u);
     // Keep at least 1 ring slot unused so writePtr == readPtr uniquely indicates empty.
-    if (pendingCount >= capacity - 1u || slots[writePtr].active) return Offer::Busy;
+    if (pendingCount >= capacity - 1u || slots[slot].active) return Offer::Busy;
 
-    const uint32_t slot = writePtr;
+    // Verified against Linux pcie/tx-gen2.c:766: TX_CMD header sequence encodes ring slot index.
     const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
 
     // Verified against Linux fw/api/tx.h + mld/tx.c + pcie/tx-gen2.c:
@@ -251,7 +252,7 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     const uint16_t bcEntry = uint16_t(frameLen & 0x3fffu);
     __builtin_memcpy(bcTbl.cpu + slot * sizeof(uint16_t), &bcEntry, sizeof(bcEntry));
 
-    const uint32_t nextWrite = (slot + 1u) % capacity;
+    const uint32_t nextWrite = (writePtr + 1u) & ptrMask;
     if (!pci.write32(csr::hbusTargWrptr, csr::hbusWrptrTx(queueId, nextWrite))) {
         return Offer::Fault;
     }
@@ -262,53 +263,68 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     return Offer::Queued;
 }
 
-bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult) {
-    // Verified against Linux mld/notif.c:406: handle TX_CMD regardless of SEQ_RX_FRAME notification bit.
+uint32_t TxQueue::complete(const RxMessage &msg, void (*cb)(void *, Ticket, TxResult), void *ctx) {
+    // Verified against Linux mld/tx.c:1271-1340 & mld/notif.c:406 (TX_RSP_API_S_VER_9):
+    // Payload is sizeof(TxRespV9) (44 B) + trailing uint32_t ssn (4 B) = 48 B total, with
+    // frame_count == 1. Reclaim [readPtr .. ssn) in 16-bit pointer space; do NOT rely on
+    // rsp.status.sequence (real BE200 firmware does not echo ((qid<<8)|slot) there).
     if (!allocated || !active || msg.groupId != cmdGroupLegacy ||
-        msg.cmd != data_cmd::txCmd || !msg.payload || msg.payloadLen < sizeof(TxRespV9)) {
-        return false;
+        msg.cmd != data_cmd::txCmd || !msg.payload ||
+        msg.payloadLen != sizeof(TxRespV9) + sizeof(uint32_t)) {
+        return 0u;
     }
     TxRespV9 rsp{};
+    uint32_t ssnWord = 0;
     __builtin_memcpy(&rsp, msg.payload, sizeof(rsp));
-    if (rsp.txQueue != queueId) return false;
+    __builtin_memcpy(&ssnWord, msg.payload + sizeof(rsp), sizeof(ssnWord));
+    if (rsp.txQueue != queueId || rsp.frameCount != 1u) return 0u;
 
-    const uint16_t seq = rsp.status.sequence;
-    if (((seq >> 8) & 0x1fu) != (queueId & 0x1fu)) return false;
-    const uint32_t slot = seq & 0xffu;
-    if (slot >= capacity || !slots[slot].active) return false;
-
-    outTicket = slots[slot].ticket;
-    const bool mcast = slots[slot].multicast;
-    slots[slot] = {};
-    --pendingCount;
-    while (readPtr != writePtr && !slots[readPtr].active) {
-        readPtr = (readPtr + 1u) % capacity;
-    }
+    const uint32_t target = ssnWord & ptrMask;
+    const uint32_t distTotal = (writePtr - readPtr) & ptrMask;
+    const uint32_t distTarget = (target - readPtr) & ptrMask;
+    if (distTotal >= capacity || distTarget == 0u || distTarget > distTotal) return 0u;
 
     const uint16_t st = rsp.status.status & tx_status::mask;
-    if (st == tx_status::success || st == tx_status::directDone) {
-        outResult = mcast ? TxResult::Sent : TxResult::Confirmed;
-    } else {
-        outResult = TxResult::Failed;
-    }
-    return true;
-}
-
-uint32_t TxQueue::reclaimUpTo(uint32_t nextReadIdx, TxResult defaultResult,
-                              void (*cb)(void *, Ticket, TxResult), void *ctx) {
-    if (!allocated || !active || nextReadIdx >= capacity) return 0u;
-    const uint32_t distTotal = (writePtr - readPtr) & (capacity - 1u);
-    const uint32_t distTarget = (nextReadIdx - readPtr) & (capacity - 1u);
-    if (distTarget > distTotal) return 0u;
+    const bool ok = (st == tx_status::success || st == tx_status::directDone);
 
     uint32_t reclaimed = 0u;
-    while (readPtr != nextReadIdx) {
-        const uint32_t idx = readPtr;
-        readPtr = (readPtr + 1u) % capacity;
-        if (!slots[idx].active) continue;
-        const Ticket tkt = slots[idx].ticket;
-        const bool mcast = slots[idx].multicast;
-        slots[idx] = {};
+    while (readPtr != target) {
+        const uint32_t slot = readPtr & (capacity - 1u);
+        readPtr = (readPtr + 1u) & ptrMask;
+        if (!slots[slot].active) continue;
+        const Ticket tkt = slots[slot].ticket;
+        const bool mcast = slots[slot].multicast;
+        slots[slot] = {};
+        --pendingCount;
+        ++reclaimed;
+        if (cb) {
+            // Matching Linux mld/tx.c:1337: any earlier slots reclaimed ahead of this response were
+            // already transmitted; the final slot at (target - 1) carries this response's status.
+            const bool slotOk = (readPtr != target) ? true : ok;
+            const TxResult res = slotOk ? (mcast ? TxResult::Sent : TxResult::Confirmed)
+                                        : TxResult::Failed;
+            cb(ctx, tkt, res);
+        }
+    }
+    return reclaimed;
+}
+
+uint32_t TxQueue::reclaimUpTo(uint32_t nextReadPtr, TxResult defaultResult,
+                              void (*cb)(void *, Ticket, TxResult), void *ctx) {
+    if (!allocated || !active) return 0u;
+    const uint32_t target = nextReadPtr & ptrMask;
+    const uint32_t distTotal = (writePtr - readPtr) & ptrMask;
+    const uint32_t distTarget = (target - readPtr) & ptrMask;
+    if (distTotal >= capacity || distTarget > distTotal) return 0u;
+
+    uint32_t reclaimed = 0u;
+    while (readPtr != target) {
+        const uint32_t slot = readPtr & (capacity - 1u);
+        readPtr = (readPtr + 1u) & ptrMask;
+        if (!slots[slot].active) continue;
+        const Ticket tkt = slots[slot].ticket;
+        const bool mcast = slots[slot].multicast;
+        slots[slot] = {};
         --pendingCount;
         ++reclaimed;
         if (cb) {

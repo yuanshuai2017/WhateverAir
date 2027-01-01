@@ -78,7 +78,7 @@ public:
         rings[qid] = addr;
         bcTbls[qid] = bcAddr;
         caps[qid] = cap;
-        lastPtr[qid] = initPtr % cap;
+        lastPtr[qid] = initPtr & 0xffffu;
     }
 
     bool open() override { return true; }
@@ -101,10 +101,11 @@ public:
             const uint32_t nextWrite = value & 0xffffu;
             assert(qid < 64 && rings[qid] != 0);
             while (lastPtr[qid] != nextWrite) {
+                const uint32_t slot = lastPtr[qid] & (caps[qid] - 1u);
                 const auto *tfdRing = dma.lookup(rings[qid], caps[qid] * sizeof(TfhTfd));
                 assert(tfdRing != nullptr);
                 TfhTfd tfd{};
-                memcpy(&tfd, tfdRing + lastPtr[qid] * sizeof(TfhTfd), sizeof(tfd));
+                memcpy(&tfd, tfdRing + slot * sizeof(TfhTfd), sizeof(tfd));
                 assert(tfd.numTbs >= 1 && tfd.numTbs <= 2);
                 assert(tfd.tbs[0].len >= 4 && tfd.tbs[0].len <= 20u);
                 std::vector<uint8_t> combined;
@@ -123,11 +124,11 @@ public:
                 if (bcTbls[qid]) {
                     const auto *bcMem = dma.lookup(bcTbls[qid], TxQueue::bcTblBytes);
                     assert(bcMem != nullptr);
-                    memcpy(&bc, bcMem + lastPtr[qid] * sizeof(uint16_t), sizeof(bc));
+                    memcpy(&bc, bcMem + slot * sizeof(uint16_t), sizeof(bc));
                 }
                 CapturedQueueWrite rec{qid, lastPtr[qid], bc, std::move(combined)};
                 writes.push_back(rec);
-                lastPtr[qid] = (lastPtr[qid] + 1u) % caps[qid];
+                lastPtr[qid] = (lastPtr[qid] + 1u) & 0xffffu;
             }
         }
         return true;
@@ -281,22 +282,34 @@ void testTxQueueGen3() {
     assert(txBody[26] == 0 && txBody[27] == 0);
     assert(memcmp(txBody + 28, frame + 26, sizeof(frame) - 26) == 0);
 
-    // Deliver matching TX_RSP v9 with TX_STATUS_SUCCESS (and SEQ_RX_FRAME notification=false).
-    TxRespV9 rsp{};
-    rsp.frameCount = 1;
-    rsp.txQueue = uint16_t(fwQid);
-    rsp.status.status = tx_status::success;
-    rsp.status.sequence = hdr.sequence;
+    // Deliver BE200 TX_RSP v9 (48 B = TxRespV9 + trailing uint32_t ssn, per Linux mld/tx.c:1279-1315).
+    // Real BE200 firmware does NOT populate rsp.status.sequence with ((qid<<8)|slot)!
+    struct __attribute__((packed)) WireTxRespV9 {
+        TxRespV9 body;
+        uint32_t ssn;
+    };
+    static_assert(sizeof(WireTxRespV9) == 48);
+
+    struct Rec { std::vector<std::pair<uint32_t, wa::TxResult>> items; } rec;
+    auto cb = [](void *ctx, wa::Ticket t, wa::TxResult r) {
+        static_cast<Rec *>(ctx)->items.push_back({t.serial, r});
+    };
+
+    WireTxRespV9 wire{};
+    wire.body.frameCount = 1;
+    wire.body.txQueue = uint16_t(fwQid);
+    wire.body.status.status = tx_status::success;
+    wire.body.status.sequence = 0; // Real BE200 silicon does not echo queue/slot here!
+    wire.ssn = initPtr + 1u;
     RxMessage msg{cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence, false, false,
-                  reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp)};
-    wa::Ticket doneTkt{};
-    wa::TxResult res = wa::TxResult::Reclaimed;
-    assert(txq.complete(msg, doneTkt, res));
-    assert(doneTkt.owner == 42 && doneTkt.serial == 7 && res == wa::TxResult::Confirmed);
+                  reinterpret_cast<const uint8_t *>(&wire), sizeof(wire)};
+    assert(txq.complete(msg, cb, &rec) == 1u);
+    assert(rec.items.size() == 1 && rec.items[0].first == 7 && rec.items[0].second == wa::TxResult::Confirmed);
     assert(txq.empty());
 
-    // Duplicate completion must be rejected.
-    assert(!txq.complete(msg, doneTkt, res));
+    // Duplicate completion (ssn == readPtr) must reclaim 0.
+    rec.items.clear();
+    assert(txq.complete(msg, cb, &rec) == 0u && rec.items.empty());
 
     // Failure status maps to TxResult::Failed even when firmware sets SEQ_RX_FRAME (notification=true)!
     wa::Ticket tkt2{42, 8, wa::Kind::Auth};
@@ -304,17 +317,20 @@ void testTxQueueGen3() {
     assert(pci.writes[1].writePtr == initPtr + 1u && pci.writes[1].bcEntry == sizeof(frame));
     CmdHeader hdr2{};
     memcpy(&hdr2, pci.writes[1].bytes.data(), sizeof(hdr2));
-    rsp.status.status = 0x86; // TX_STATUS_FAIL_LONG_LIMIT
-    rsp.status.sequence = hdr2.sequence;
+    wire.body.status.status = 0x86; // TX_STATUS_FAIL_LONG_LIMIT
+    wire.body.status.sequence = 0;
+    wire.ssn = initPtr + 2u;
     msg.sequence = uint16_t(hdr2.sequence | seqRxNotificationBit);
     msg.notification = true;
-    assert(txq.complete(msg, doneTkt, res));
-    assert(doneTkt.serial == 8 && res == wa::TxResult::Failed);
+    assert(txq.complete(msg, cb, &rec) == 1u);
+    assert(rec.items.size() == 1 && rec.items[0].first == 8 && rec.items[0].second == wa::TxResult::Failed);
 
-    // Multi-slot reclaimUpTo() across ring wrap-around (254 -> 255 -> 0 -> 1) + out-of-range guard + reclaimAll().
+    // Verify 16-bit write_ptr progression past capacity=256 (254 -> 255 -> 256 -> 257, NOT 0!)
+    // AND across 16-bit wrap (65534 -> 65535 -> 0 -> 1) per Linux cfg/bz.c:23 (max_tfd_queue_size=65536).
     {
         txq.deactivate();
         txq.activate(fwQid, 254u);
+        pci.writes.clear();
         pci.attachQueue(fwQid, txq.dmaAddr(), TxQueue::capacity, txq.bcTblDma(), 254u);
         uint8_t mcastFrame[36]{};
         mcastFrame[0] = 0x88;
@@ -324,24 +340,39 @@ void testTxQueueGen3() {
         assert(txq.submit(pci, {42, 102, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
         assert(txq.submit(pci, {42, 103, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
         assert(txq.pending() == 4);
+        assert(pci.writes.size() == 4 && pci.writes[2].writePtr == 256u && pci.writes[3].writePtr == 257u);
+        assert(txq.writeIndex() == 258u);
 
-        struct Rec { std::vector<std::pair<uint32_t, wa::TxResult>> items; } rec;
-        auto cb = [](void *ctx, wa::Ticket t, wa::TxResult r) {
-            static_cast<Rec *>(ctx)->items.push_back({t.serial, r});
-        };
-        // Out-of-range nextReadIdx (index 5 is ahead of writePtr 2) MUST reclaim 0.
-        assert(txq.reclaimUpTo(5u, wa::TxResult::Confirmed, cb, &rec) == 0 && txq.pending() == 4);
-        // Reclaim slots 254, 255, 0 (up to nextReadIdx=1) with Confirmed (mcast maps to Sent).
-        assert(txq.reclaimUpTo(1u, wa::TxResult::Confirmed, cb, &rec) == 3 && txq.pending() == 1);
+        rec.items.clear();
+        // Out-of-range nextReadPtr (260 is ahead of writePtr 258) MUST reclaim 0.
+        assert(txq.reclaimUpTo(260u, wa::TxResult::Confirmed, cb, &rec) == 0 && txq.pending() == 4);
+        // Reclaim ptrs 254, 255, 256 (up to nextReadPtr=257) with Confirmed (mcast maps to Sent).
+        assert(txq.reclaimUpTo(257u, wa::TxResult::Confirmed, cb, &rec) == 3 && txq.pending() == 1);
         assert(rec.items.size() == 3);
         assert(rec.items[0].first == 100 && rec.items[0].second == wa::TxResult::Confirmed);
         assert(rec.items[1].first == 101 && rec.items[1].second == wa::TxResult::Sent);
         assert(rec.items[2].first == 102 && rec.items[2].second == wa::TxResult::Confirmed);
 
-        // Flush remaining slot 1 via reclaimAll(Failed).
+        // Flush remaining ptr 257 via reclaimAll(Failed).
         rec.items.clear();
         assert(txq.reclaimAll(wa::TxResult::Failed, cb, &rec) == 1 && txq.empty());
         assert(rec.items.size() == 1 && rec.items[0].first == 103 && rec.items[0].second == wa::TxResult::Failed);
+
+        // 16-bit counter wraparound across 65534 -> 65535 -> 0 -> 1 via TX_RESP ssn=1.
+        txq.deactivate();
+        txq.activate(fwQid, 65534u);
+        pci.writes.clear();
+        pci.attachQueue(fwQid, txq.dmaAddr(), TxQueue::capacity, txq.bcTblDma(), 65534u);
+        assert(txq.submit(pci, {42, 200, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.submit(pci, {42, 201, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.submit(pci, {42, 202, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.writeIndex() == 1u);
+        assert(pci.writes[0].writePtr == 65534u && pci.writes[1].writePtr == 65535u && pci.writes[2].writePtr == 0u);
+        rec.items.clear();
+        wire.body.status.status = tx_status::success;
+        wire.ssn = 1u;
+        assert(txq.complete(msg, cb, &rec) == 3u && txq.empty());
+        assert(rec.items.size() == 3 && rec.items[0].first == 200 && rec.items[2].first == 202);
     }
 
     txq.deactivate();

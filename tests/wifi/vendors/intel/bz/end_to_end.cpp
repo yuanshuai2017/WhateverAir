@@ -442,8 +442,9 @@ public:
         const auto ci = readCi();
         const auto *tfds = dma.lookupMut(ci.mtrBaseAddr, CommandRing::capacity * sizeof(TfhTfd));
         while (cmdReadPtr != nextWrite) {
+            const uint32_t cmdSlot = cmdReadPtr & (CommandRing::capacity - 1u);
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + cmdReadPtr * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + cmdSlot * sizeof(TfhTfd), sizeof(tfd));
             const auto tfdBytes = readTfd(dma, tfd);
             const uint8_t *buf = tfdBytes.data();
             CmdHeaderWide wh{};
@@ -495,7 +496,7 @@ public:
                 } else {
                     assert(false && "Unexpected SCD operation");
                 }
-                cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
                 continue;
             }
 
@@ -535,7 +536,7 @@ public:
                     }
                     // Verified on live BE200 (BZ) + Linux iwl-csr.h:637: SW_ERR is BIT(5), not BIT(25).
                     regs[csr::intStatus / 4] |= csr::intBitSwErrBz;
-                    cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                    cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
                     continue;
                 }
                 // Firmware delivers INIT_COMPLETE_NOTIF after PHY_CONFIGURATION_CMD!
@@ -667,7 +668,7 @@ public:
                 injectRx(scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&comp), sizeof(comp));
             }
-            cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+            cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
         }
     }
 
@@ -681,8 +682,9 @@ public:
         const auto *bcTbl = dma.lookupMut(q->bcDma, TxQueue::bcTblBytes);
         assert(tfds != nullptr && bcTbl != nullptr);
         while (q->readPtr != nextWrite) {
+            const uint32_t slot = q->readPtr & (TxQueue::capacity - 1u);
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + q->readPtr * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + slot * sizeof(TfhTfd), sizeof(tfd));
             const auto tfdBytes = readTfd(dma, tfd);
             const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
@@ -691,7 +693,7 @@ public:
             memcpy(&tc, buf + sizeof(hdr), sizeof(tc));
 
             uint16_t bcEnt = 0;
-            memcpy(&bcEnt, bcTbl + q->readPtr * sizeof(uint16_t), sizeof(bcEnt));
+            memcpy(&bcEnt, bcTbl + slot * sizeof(uint16_t), sizeof(bcEnt));
             assert(bcEnt == uint16_t(tc.len & 0x3fffu) && "BZ byte-count table entry mismatch");
             // Verified against Linux mld/tx.c:740-750: Station STA 0 MUST let FW TLC choose rate (never cmdRate)!
             assert((tc.flags & tx_flags::cmdRate) == 0 && tc.rateNFlags == 0u &&
@@ -716,7 +718,7 @@ public:
             }
             txFrames.push_back({hdr.sequence, tc.flags, tc.offloadAssist, tc.len, dot11});
 
-            const uint32_t nextRead = (q->readPtr + 1u) % TxQueue::capacity;
+            const uint32_t nextRead = (q->readPtr + 1u) & 0xffffu;
             if (useBaNotifForQos && dot11[0] == 0x88) {
                 struct __attribute__((packed)) SingleBaNotif {
                     CompressedBaNotif hdr;
@@ -732,11 +734,16 @@ public:
                 injectRx(cmdGroupLegacy, data_cmd::baNotifCmd, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&ba), sizeof(ba));
             } else {
-                TxRespV9 rsp{};
-                rsp.frameCount = 1;
-                rsp.txQueue = uint16_t(qid);
-                rsp.status.status = tx_status::success;
-                rsp.status.sequence = hdr.sequence;
+                // Real BE200 TX_RSP v9 (48 B = TxRespV9 + trailing uint32_t ssn; status.sequence unused).
+                struct __attribute__((packed)) WireTxRespV9 {
+                    TxRespV9 body;
+                    uint32_t ssn;
+                } rsp{};
+                rsp.body.frameCount = 1;
+                rsp.body.txQueue = uint16_t(qid);
+                rsp.body.status.status = tx_status::success;
+                rsp.body.status.sequence = 0;
+                rsp.ssn = nextRead;
                 injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
                          reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
             }
@@ -787,7 +794,7 @@ public:
                 }
             }
 
-            q->readPtr = (q->readPtr + 1u) % TxQueue::capacity;
+            q->readPtr = nextRead;
         }
     }
 };

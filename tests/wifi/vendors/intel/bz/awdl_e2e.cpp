@@ -297,8 +297,9 @@ public:
         const auto ci = readCi();
         const auto *tfds = dma.lookupMut(ci.mtrBaseAddr, CommandRing::capacity * sizeof(TfhTfd));
         while (cmdReadPtr != nextWrite) {
+            const uint32_t cmdSlot = cmdReadPtr & (CommandRing::capacity - 1u);
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + cmdReadPtr * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + cmdSlot * sizeof(TfhTfd), sizeof(tfd));
             const auto tfdBytes = readTfd(dma, tfd);
             const uint8_t *buf = tfdBytes.data();
             CmdHeaderWide wh{};
@@ -343,7 +344,7 @@ public:
                 } else {
                     assert(false);
                 }
-                cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
                 continue;
             }
 
@@ -369,7 +370,7 @@ public:
                 ++txFlushCount;
                 injectRx(wh.groupId, wh.cmd, 0, wh.sequence,
                          reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
-                cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
                 continue;
             }
 
@@ -445,7 +446,7 @@ public:
                 injectRx(scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&comp), sizeof(comp));
             }
-            cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+            cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
         }
     }
 
@@ -464,8 +465,9 @@ public:
         const auto *tfds = dma.lookupMut(q.tfdDma, TxQueue::capacity * sizeof(TfhTfd));
         const auto *bcTbl = dma.lookupMut(q.bcDma, TxQueue::bcTblBytes);
         while (q.readPtr != nextWrite) {
+            const uint32_t slot = q.readPtr & (TxQueue::capacity - 1u);
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + slot * sizeof(TfhTfd), sizeof(tfd));
             const auto tfdBytes = readTfd(dma, tfd);
             const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
@@ -474,7 +476,7 @@ public:
             memcpy(&tc, buf + sizeof(hdr), sizeof(tc));
             assert((tc.flags & tx_flags::cmdRate) == 0 && "Station STA 0 must never set cmdRate");
             uint16_t bcEnt = 0;
-            memcpy(&bcEnt, bcTbl + q.readPtr * sizeof(uint16_t), sizeof(bcEnt));
+            memcpy(&bcEnt, bcTbl + slot * sizeof(uint16_t), sizeof(bcEnt));
             assert(bcEnt == uint16_t(tc.len & 0x3fffu));
             const uint32_t mh = ((tc.offloadAssist >> 8) & 0x1fu) * 2u;
             const uint32_t pad = (tc.offloadAssist & (1u << 13)) ? 2u : 0u;
@@ -482,11 +484,16 @@ public:
             std::vector<uint8_t> dot11(raw, raw + mh);
             dot11.insert(dot11.end(), raw + mh + pad, raw + tc.len + pad);
 
-            TxRespV9 rsp{};
-            rsp.frameCount = 1;
-            rsp.txQueue = uint16_t(q.qid);
-            rsp.status.status = tx_status::success;
-            rsp.status.sequence = hdr.sequence;
+            const uint32_t nextRead = (q.readPtr + 1u) & 0xffffu;
+            struct __attribute__((packed)) WireTxRespV9 {
+                TxRespV9 body;
+                uint32_t ssn;
+            } rsp{};
+            rsp.body.frameCount = 1;
+            rsp.body.txQueue = uint16_t(q.qid);
+            rsp.body.status.status = tx_status::success;
+            rsp.body.status.sequence = 0;
+            rsp.ssn = nextRead;
             injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
                      reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
 
@@ -517,7 +524,7 @@ public:
                 memcpy(echo.data() + 16, dot11.data() + 16, 6);
                 injectAirFrame(apChannel, echo.data(), uint16_t(echo.size()));
             }
-            q.readPtr = (q.readPtr + 1u) % TxQueue::capacity;
+            q.readPtr = nextRead;
         }
     }
 
@@ -528,8 +535,9 @@ public:
         const auto *tfds = dma.lookupMut(q.tfdDma, TxQueue::capacity * sizeof(TfhTfd));
         const auto *bcTbl = dma.lookupMut(q.bcDma, TxQueue::bcTblBytes);
         while (q.readPtr != nextWrite) {
+            const uint32_t slot = q.readPtr & (TxQueue::capacity - 1u);
             TfhTfd tfd{};
-            memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
+            memcpy(&tfd, tfds + slot * sizeof(TfhTfd), sizeof(tfd));
             const auto tfdBytes = readTfd(dma, tfd);
             const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
@@ -537,7 +545,7 @@ public:
             memcpy(&hdr, buf, sizeof(hdr));
             memcpy(&tc, buf + sizeof(hdr), sizeof(tc));
             uint16_t bcEnt = 0;
-            memcpy(&bcEnt, bcTbl + q.readPtr * sizeof(uint16_t), sizeof(bcEnt));
+            memcpy(&bcEnt, bcTbl + slot * sizeof(uint16_t), sizeof(bcEnt));
             assert(bcEnt == uint16_t(tc.len & 0x3fffu));
             assert((tc.flags & tx_flags::encryptDis) != 0);
             assert((tc.flags & tx_flags::cmdRate) != 0);
@@ -556,14 +564,19 @@ public:
                 // Deliberately keep slot pending in FW to verify TXPATH_FLUSH on recall!
                 return;
             }
-            TxRespV9 rsp{};
-            rsp.frameCount = 1;
-            rsp.txQueue = uint16_t(q.qid);
-            rsp.status.status = tx_status::success;
-            rsp.status.sequence = hdr.sequence;
+            const uint32_t nextRead = (q.readPtr + 1u) & 0xffffu;
+            struct __attribute__((packed)) WireTxRespV9 {
+                TxRespV9 body;
+                uint32_t ssn;
+            } rsp{};
+            rsp.body.frameCount = 1;
+            rsp.body.txQueue = uint16_t(q.qid);
+            rsp.body.status.status = tx_status::success;
+            rsp.body.status.sequence = 0;
+            rsp.ssn = nextRead;
             injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
                      reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
-            q.readPtr = (q.readPtr + 1u) % TxQueue::capacity;
+            q.readPtr = nextRead;
         }
     }
 };
@@ -876,6 +889,20 @@ void testLinkedSameChannelRocCoexistence() {
     for (int i = 0; i < 10 && !machine.session.idle(); ++i) stepAll(machine, radio, now, 2000, true);
     assert(machine.session.idle() && pci.rocRemoves == 1 && pci.auxStaRemoves == 1);
     assert(pci.staMacRemoves == 0);
+
+    // Run 22 additional AWDL superframes (>132 HCMDs) so CommandRing crosses capacity=128
+    // (0x7f -> 0x80) without wrapping HBUS_TARG_WRPTR to 0 (reproduces live UMAC 0x201010a3).
+    for (unsigned cycle = 1; cycle <= 22; ++cycle) {
+        const uint32_t beforeAdds = pci.rocAdds;
+        const uint64_t awStart = epoch + uint64_t(cycle) * 16ULL * 65536ULL;
+        now = awStart;
+        for (int i = 0; i < 10 && pci.rocAdds == beforeAdds; ++i) stepAll(machine, radio, now, 1000);
+        assert(pci.rocAdds == beforeAdds + 1);
+        now = awStart + 66000ULL;
+        for (int i = 0; i < 6 && machine.isAwdlActive(); ++i) stepAll(machine, radio, now, 2000);
+        assert(!machine.isAwdlActive() && !machine.isFaulted());
+    }
+    assert(machine.cmdState().writeIndex() >= 140u && machine.cmdState().pending() == 0);
 
     assert(machine.shutdown(Cause::Requested) && dma.liveCount() == 0);
 }
