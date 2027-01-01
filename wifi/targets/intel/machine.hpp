@@ -86,18 +86,22 @@ class Machine final : private RadioBackend
 
     bz::CommandRing cmdRing;
     bz::RxRing rxRing;
-    bz::TxQueue txQueue;      // Station STA 0, TID 15 (Mgmt / EAPOL / non-QoS)
-    bz::TxQueue dataTxQueue;  // Station STA 0, TID 0 (QoS Data)
+    bz::TxQueue txQueue;          // Station STA 0, TID 15 (Mgmt / EAPOL / non-QoS)
+    bz::TxQueue dataTxQueue[4];   // Station STA 0, WMM QoS Data queues (admitted BE/BK/VI/VO TIDs)
+    uint8_t dataTxTid[4]{0, 1, 5, 6};
     bz::Boot boot;
     bz::PnvmLoader pnvm;
     bz::MldController mld;
     bz::UmacScanner scanner;
     bz::Gp2RxClock rxClock{};
 #ifdef WA_AWDL
-    bz::TxQueue directAuxQueue; // AWDL AUX STA 11, TID 15 (announcements / MI / multicast)
-    bz::TxQueue directTxQueue;  // AWDL peer STA 10, TID 0 (unicast TLC data)
+    bz::TxQueue directAuxQueue;   // AWDL AUX STA 11, TID 8 (resumed via ROC_CMD)
     bz::AwdlController awdl;
     bool auxStaInstalled = false;
+    bool rocPending = false;
+    bool rocActive = false;
+    bool rocNeedsRemove = false;
+    ChannelSpec rocChannel{};
     VisitRequest directVisit{};
     uint64_t stopUs = 0;
     ChannelSpec visitTuned{};
@@ -135,23 +139,27 @@ class Machine final : private RadioBackend
     bool syncCmdDone = false;
     uint16_t syncCmdSeq = 0;
     uint32_t syncRspLen = 0;
-    uint8_t syncRspBuf[64]{};
+    uint8_t syncRspBuf[256]{};
     uint8_t rxPlainBuf[bz::RxRing::rxBufferBytes]{};
 
     static void rxEntry(void *ctx, const bz::RxMessage &msg);
+    static void txReclaimEntry(void *ctx, Ticket ticket, TxResult result);
     void handleRx(const bz::RxMessage &msg);
+    bz::TxQueue *findTxQueueById(uint32_t fwQueueId);
     bool sendSyncCmd(uint8_t grp, uint8_t op, const void *req, uint16_t reqLen,
                      void *rspOut, uint32_t rspCap, uint32_t &rspLenOut,
                      unsigned timeoutMs = 200);
     bool waitCmdAck(uint16_t seq, unsigned timeoutMs = 200);
     bool allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
+    bool flushStaTxqs(uint32_t staId);
     bool awaitingBootRsp() const;
     bool submitBootStep(BootPhase nextPhase);
 #ifdef WA_AWDL
-    bool leaveAwdlChannel();
     bool installAuxSta(const MacAddress &local);
     bool removeAuxSta();
+    bool startAwdlRoc(ChannelSpec target, uint32_t durationMs);
+    bool stopAwdlRoc();
 #endif
 
     // RadioBackend / StationRadio overrides.
@@ -161,20 +169,23 @@ class Machine final : private RadioBackend
     bool install(bool group, uint8_t slot, const uint8_t *key) override;
     Offer send(Ticket t, uint64_t now, ChannelSpec ch, const uint8_t *bytes, unsigned n) override;
     bool empty() const override {
+        if (!txQueue.empty()) return false;
+        for (const auto &q : dataTxQueue) {
+            if (!q.empty()) return false;
+        }
 #ifdef WA_AWDL
-        return txQueue.empty() && dataTxQueue.empty() &&
-               directAuxQueue.empty() && directTxQueue.empty();
-#else
-        return txQueue.empty() && dataTxQueue.empty();
+        if (!directAuxQueue.empty()) return false;
 #endif
+        return true;
     }
     bool clear() override;
     bool changeAddress(const MacAddress &previous, const MacAddress &next) override;
     bool subscribe(Signal signal) override;
     uint64_t nextPollUs() const override {
 #ifdef WA_AWDL
-        if (directVisit.id && !visitRestored && directAuxQueue.empty() && directTxQueue.empty() &&
-            (!visitTuned.primary || visitReturning)) {
+        if (directVisit.id && !visitRestored &&
+            ((!rocPending && !rocActive && !visitTuned.primary) ||
+             (rocActive && !visitTuned.primary) || visitReturning)) {
             return 0;
         }
 #endif
@@ -186,14 +197,13 @@ class Machine final : private RadioBackend
     bool cancelScan(uint64_t id) override;
 
 #ifdef WA_AWDL
-    // DiscoveryPort / VisitPort / DirectPort overrides (BE200 virtual BSS_STA AWDL).
+    // DiscoveryPort / VisitPort / DirectPort overrides (BE200 Linux iwlmld ROC_CMD + AUX_STA 11).
     bool permits(ChannelSpec ch, bool shared = false) const override {
-        return card.region.permits(ch) && ch.widthMHz <= 80 &&
-               (!shared || ch == session.station().home());
+        return card.region.permits(ch) && ch.widthMHz == 20 && !shared;
     }
     bool stillListening(uint64_t id, ChannelSpec ch) const override {
         return id && directVisit.id == id && !visitRestored && !scanner.isRunning() &&
-               visitTuned == ch;
+               rocActive && visitTuned == ch;
     }
     bool acceptsVisit(ChannelSpec home, const VisitPlan &plan, bool consecutive) const override;
     SettingResult identity(const MacAddress &local, bool on) override;
@@ -204,8 +214,8 @@ class Machine final : private RadioBackend
     PeerReply releasePeer(const PeerIdentity &peer) override;
     bool peerReady(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) const override;
     PeerReply preparePeer(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) override;
-    Setting directAgreement(const Agreement &a, bool enable) override {
-        return awdl.agreement(a, enable);
+    Setting directAgreement(const Agreement &, bool enable) override {
+        return enable ? Setting::Refused : Setting::Applied;
     }
     Offer transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
                          const uint8_t *bytes, unsigned n) override;
@@ -227,14 +237,14 @@ public:
           cmdRing(allocator, 0),
           rxRing(allocator, 0),
           txQueue(allocator),
-          dataTxQueue(allocator),
+          dataTxQueue{bz::TxQueue(allocator), bz::TxQueue(allocator),
+                      bz::TxQueue(allocator), bz::TxQueue(allocator)},
           boot(device, allocator),
           pnvm(allocator),
           mld(device, cmdRing),
           scanner(device, cmdRing),
 #ifdef WA_AWDL
           directAuxQueue(allocator),
-          directTxQueue(allocator),
           awdl(device, cmdRing),
 #endif
           session(*this, core, counters, radio, host, auth
@@ -272,12 +282,12 @@ public:
     uint32_t irqEdges() const { return io ? (io->interrupts() - irqBase) : 0u; }
     uint64_t txQueueDma() const { return txQueue.dmaAddr(); }
     uint32_t totalTxPending() const {
+        uint32_t total = txQueue.pending();
+        for (const auto &q : dataTxQueue) total += q.pending();
 #ifdef WA_AWDL
-        return txQueue.pending() + dataTxQueue.pending() +
-               directAuxQueue.pending() + directTxQueue.pending();
-#else
-        return txQueue.pending() + dataTxQueue.pending();
+        total += directAuxQueue.pending();
 #endif
+        return total;
     }
     const bz::Boot &bootState() const { return boot; }
     const bz::PnvmLoader &pnvmState() const { return pnvm; }
@@ -287,7 +297,7 @@ public:
     const bz::RxRing &rxState() const { return rxRing; }
     const bz::TxQueue &txState() const { return txQueue; }
 #ifdef WA_AWDL
-    uint64_t directTxQueueDma() const { return directTxQueue.dmaAddr(); }
+    bool isAwdlActive() const { return rocActive; }
     const bz::AwdlController &awdlState() const { return awdl; }
 #endif
 };

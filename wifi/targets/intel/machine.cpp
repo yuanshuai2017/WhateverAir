@@ -9,7 +9,7 @@ constexpr uint64_t linkedReturnReserveUs = 5000;
 constexpr uint64_t minUsableVisitUs = 4000;
 
 uint64_t visitStopAt(ChannelSpec home, const VisitPlan &p) {
-    if (!p.channel.valid() || p.channel.widthMHz > 80 || p.until() <= p.start) return 0;
+    if (!p.channel.valid() || p.channel.widthMHz != 20 || p.until() <= p.start) return 0;
     if (!home.primary) return p.until();
     if (p.returnBy <= p.start || p.returnBy - p.start <= linkedReturnReserveUs) return 0;
     const uint64_t back = p.returnBy - linkedReturnReserveUs;
@@ -20,6 +20,22 @@ uint64_t visitStopAt(ChannelSpec home, const VisitPlan &p) {
 
 void Machine::rxEntry(void *ctx, const bz::RxMessage &msg) {
     static_cast<Machine *>(ctx)->handleRx(msg);
+}
+
+void Machine::txReclaimEntry(void *ctx, Ticket ticket, TxResult result) {
+    static_cast<Machine *>(ctx)->session.completed(ticket, result);
+}
+
+bz::TxQueue *Machine::findTxQueueById(uint32_t fwQueueId) {
+    if (!fwQueueId) return nullptr;
+    if (txQueue.isActive() && txQueue.id() == fwQueueId) return &txQueue;
+    for (auto &q : dataTxQueue) {
+        if (q.isActive() && q.id() == fwQueueId) return &q;
+    }
+#ifdef WA_AWDL
+    if (directAuxQueue.isActive() && directAuxQueue.id() == fwQueueId) return &directAuxQueue;
+#endif
+    return nullptr;
 }
 
 bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, uint32_t rxEntries,
@@ -52,18 +68,18 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     syncCmdWaiting = false;
     syncCmdDone = false;
 
-    const bool queuesOk = cmdRing.init() && rxRing.init(rxEntries) &&
-                          txQueue.init() && dataTxQueue.init()
+    const bool queuesOk = cmdRing.init() && rxRing.init(rxEntries) && txQueue.init() &&
+                          dataTxQueue[0].init() && dataTxQueue[1].init() &&
+                          dataTxQueue[2].init() && dataTxQueue[3].init()
 #ifdef WA_AWDL
-                          && directAuxQueue.init() && directTxQueue.init()
+                          && directAuxQueue.init()
 #endif
         ;
     if (!queuesOk) {
 #ifdef WA_AWDL
-        directTxQueue.reset();
         directAuxQueue.reset();
 #endif
-        dataTxQueue.reset();
+        for (auto &q : dataTxQueue) q.reset();
         txQueue.reset();
         rxRing.reset();
         cmdRing.reset();
@@ -92,10 +108,9 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
             masterEnabled = false;
         }
 #ifdef WA_AWDL
-        directTxQueue.reset();
         directAuxQueue.reset();
 #endif
-        dataTxQueue.reset();
+        for (auto &q : dataTxQueue) q.reset();
         txQueue.reset();
         rxRing.reset();
         cmdRing.reset();
@@ -154,9 +169,11 @@ bool Machine::waitCmdAck(uint16_t seq, unsigned timeoutMs) {
             return false;
         }
         if (syncCmdDone) {
-            const bool ok = (syncRspLen < sizeof(uint32_t)) || (lastCmdStatus == 0);
+            // Verified against Linux mld/hcmd.h (iwl_mld_send_cmd_pdu): MLD control commands
+            // succeed when firmware acknowledges the HCMD without timeout or fault; commands
+            // with explicit response structs parse them via sendSyncCmd().
             syncCmdWaiting = false;
-            return ok;
+            return true;
         }
         if (attempt < timeoutMs) pci.sleepMs(1);
     }
@@ -197,6 +214,27 @@ bool Machine::freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid) {
                                             &cmd, sizeof(cmd), nullptr, 0, rspLen);
     q.deactivate();
     return ok;
+}
+
+bool Machine::flushStaTxqs(uint32_t staId) {
+    // Verified against Linux mld/tx.c:1430-1500 & fw/api/commands.h:156:
+    // TXPATH_FLUSH (cmd 0x1e, grpLegacy -> wire grpLong 0x01, v2) flushes FW queues for staId
+    // and returns read_after_flush per queue so host reclaims unsent TFD slots.
+    bz::TxPathFlushCmd req{staId, 0xffffu, 0u};
+    bz::TxPathFlushRsp rsp{};
+    uint32_t rspLen = 0;
+    if (!sendSyncCmd(bz::mld_cmd::grpLegacy, bz::mld_cmd::txPathFlush,
+                     &req, sizeof(req), &rsp, sizeof(rsp), rspLen) ||
+        rspLen < sizeof(rsp) || rsp.staId != staId || rsp.numFlushedQueues > 16u) {
+        return false;
+    }
+    for (uint16_t i = 0; i < rsp.numFlushedQueues; ++i) {
+        if (auto *q = findTxQueueById(rsp.queues[i].queueNum)) {
+            q->reclaimUpTo(rsp.queues[i].readAfterFlush, TxResult::Failed,
+                           &Machine::txReclaimEntry, this);
+        }
+    }
+    return true;
 }
 
 bool Machine::awaitingBootRsp() const {
@@ -468,19 +506,78 @@ void Machine::handleRx(const bz::RxMessage &msg) {
     if (msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::data_cmd::txCmd) {
         Ticket ticket{};
         TxResult result = TxResult::Failed;
-        if (txQueue.complete(msg, ticket, result) || dataTxQueue.complete(msg, ticket, result)) {
+        if (txQueue.complete(msg, ticket, result)) {
             session.completed(ticket, result);
             return;
         }
+        for (auto &q : dataTxQueue) {
+            if (q.complete(msg, ticket, result)) {
+                session.completed(ticket, result);
+                return;
+            }
+        }
 #ifdef WA_AWDL
-        if (directAuxQueue.complete(msg, ticket, result) ||
-            directTxQueue.complete(msg, ticket, result)) {
+        if (directAuxQueue.complete(msg, ticket, result)) {
             session.completed(ticket, result);
             return;
         }
 #endif
         return;
     }
+
+    if (msg.notification && msg.groupId == bz::cmdGroupLegacy &&
+        msg.cmd == bz::data_cmd::baNotifCmd) {
+        // Verified against Linux mld/tx.c:1554-1600: reclaim TFD slots up to tfd_index per queue.
+        if (!msg.payload || msg.payloadLen < sizeof(bz::CompressedBaNotif)) return;
+        bz::CompressedBaNotif ba{};
+        __builtin_memcpy(&ba, msg.payload, sizeof(ba));
+        const uint32_t tfdBytes = uint32_t(ba.tfdCnt) * uint32_t(sizeof(bz::CompressedBaTfd));
+        if (!ba.tfdCnt || sizeof(ba) + tfdBytes > msg.payloadLen) return;
+        const uint8_t *tfdBase = msg.payload + sizeof(ba);
+        for (uint16_t i = 0; i < ba.tfdCnt; ++i) {
+            bz::CompressedBaTfd entry{};
+            __builtin_memcpy(&entry, tfdBase + uint32_t(i) * sizeof(entry), sizeof(entry));
+            if (auto *q = findTxQueueById(entry.qNum)) {
+                q->reclaimUpTo(entry.tfdIndex, TxResult::Confirmed,
+                               &Machine::txReclaimEntry, this);
+            }
+        }
+        return;
+    }
+
+    if (msg.notification && msg.groupId == bz::mld_cmd::grpMacConf &&
+        msg.cmd == bz::mld_cmd::sessionProtNotif) {
+        if (msg.payload && msg.payloadLen >= sizeof(bz::SessionProtNotif)) {
+            bz::SessionProtNotif sn{};
+            __builtin_memcpy(&sn, msg.payload, sizeof(sn));
+            mld.onSessionProtNotif(sn);
+        }
+        return;
+    }
+
+#ifdef WA_AWDL
+    if (msg.notification && msg.groupId == bz::mld_cmd::grpMacConf &&
+        msg.cmd == bz::mld_cmd::rocNotif) {
+        // Verified against Linux mld/roc.c:227-260: update ROC state flags only (never call
+        // session.readyVisit() inside handleRx() to avoid reentrancy during sendSyncCmd()).
+        if (msg.payload && msg.payloadLen >= sizeof(bz::RocNotif)) {
+            bz::RocNotif rn{};
+            __builtin_memcpy(&rn, msg.payload, sizeof(rn));
+            if (rn.activity == bz::roc_activity::hotspot && (rocPending || rocActive)) {
+                if (rn.success && rn.started) {
+                    rocPending = false;
+                    rocActive = true;
+                } else {
+                    rocPending = false;
+                    rocActive = false;
+                    rocNeedsRemove = (rn.started != 0);
+                    visitReturning = true;
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     if (msg.notification && msg.groupId == bz::scan_cmd::grpLegacy &&
         msg.cmd == bz::scan_cmd::scanCompleteUmac) {
@@ -559,14 +656,24 @@ void Machine::handleRx(const bz::RxMessage &msg) {
 bool Machine::prepare(Flow, const Profile &ap, ChannelSpec target) {
     if (!ready || faulted || target != ap.channel) return false;
 #ifdef WA_AWDL
-    if (awdl.hasLink() && !leaveAwdlChannel()) return false;
+    if ((rocPending || rocActive || rocNeedsRemove || auxStaInstalled) && !stopAwdlRoc()) {
+        return false;
+    }
 #endif
-    if (!mld.prepare(ap, target)) return false;
+    if (!mld.prepare(ap, target) || !waitCmdAck(mld.lastCommandSeq())) {
+        if (!faulted && mld.hasLink()) {
+            mld.clear();
+            if (cmdRing.pending()) waitCmdAck(mld.lastCommandSeq());
+        }
+        return false;
+    }
+    dataTxTid[0] = bz::txq_tid::be;
     if (!allocFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt) ||
-        !allocFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be)) {
-        freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be);
+        !allocFwTxQueue(dataTxQueue[0], 1u << 0, bz::txq_tid::be)) {
+        freeFwTxQueue(dataTxQueue[0], 1u << 0, bz::txq_tid::be);
         freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt);
         mld.clear();
+        if (cmdRing.pending()) waitCmdAck(mld.lastCommandSeq());
         return false;
     }
     return true;
@@ -574,50 +681,92 @@ bool Machine::prepare(Flow, const Profile &ap, ChannelSpec target) {
 
 bool Machine::bind(uint16_t aid, const Wmm &params, const LinkPhy &phy) {
     if (!ready || faulted) return false;
-    return mld.bind(aid, params, phy);
+    if (!mld.bind(aid, params, phy) || !waitCmdAck(mld.lastCommandSeq())) return false;
+    if (params.active) {
+        // Allocate matching TVQM queues for all WMM ACs Tahoe can emit (BE=0, BK=1, VI=5, VO=6,
+        // applying AP ACM downgrade order per qos.hpp) so 802.11 QoS TID always matches FW queue TID.
+        static constexpr uint8_t baseTid[4] = {0, 1, 5, 6};
+        uint8_t want[4]{};
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            Path p{Interface::Station, 0, baseTid[lane]};
+            params.admit(p);
+            want[lane] = p.tid;
+        }
+        if (want[0] != dataTxTid[0]) {
+            if (!freeFwTxQueue(dataTxQueue[0], 1u << 0, dataTxTid[0])) return false;
+            dataTxTid[0] = want[0];
+            if (!allocFwTxQueue(dataTxQueue[0], 1u << 0, dataTxTid[0])) return false;
+        }
+        for (unsigned lane = 1; lane < 4; ++lane) {
+            bool duplicate = false;
+            for (unsigned prev = 0; prev < lane; ++prev) {
+                if (dataTxQueue[prev].isActive() && dataTxTid[prev] == want[lane]) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            dataTxTid[lane] = want[lane];
+            if (!allocFwTxQueue(dataTxQueue[lane], 1u << 0, dataTxTid[lane])) return false;
+        }
+    }
+    return true;
 }
 
 bool Machine::contention(const Wmm &params) {
     if (!ready || faulted) return false;
-    return mld.updateContention(params);
+    return mld.updateContention(params) && waitCmdAck(mld.lastCommandSeq());
 }
 
 bool Machine::install(bool group, uint8_t slot, const uint8_t *key) {
     if (!ready || faulted) return false;
-    return mld.installKey(group, slot, key);
+    return mld.installKey(group, slot, key) && waitCmdAck(mld.lastCommandSeq());
 }
 
-Offer Machine::send(Ticket t, uint64_t, ChannelSpec ch, const uint8_t *bytes, unsigned n) {
+Offer Machine::send(Ticket t, uint64_t, ChannelSpec, const uint8_t *bytes, unsigned n) {
     if (!ready || faulted) return Offer::Fault;
     if (!bytes || n < 10u || n > bz::TxQueue::maxFrameBytes) return Offer::Drop;
 
     const bool encrypted = (bytes[1] & 0x40u) != 0u;
     uint16_t flags = encrypted ? 0u : bz::tx_flags::encryptDis;
-    uint32_t rate = 0;
 
+    // Verified against Linux mld/tx.c:735-755: Station STA 0 MUST let firmware TLC pick rate
+    // (never set tx_flags::cmdRate), and marks mgmt/EAPOL/pre-assoc frames with highPri.
     const bool isData = (bytes[0] & 0x0cu) == 0x08u;
     const bool isQosData = (bytes[0] & 0x8cu) == 0x88u;
     if (!isData || t.kind != Kind::Network || !mld.isAssociated()) {
         flags |= bz::tx_flags::highPri;
     }
-    if (!isData || !mld.isAssociated()) {
-        flags |= bz::tx_flags::cmdRate;
-        rate = ((ch.band == 2) ? bz::rate_v2::modCck : bz::rate_v2::modOfdm) | bz::rate_v2::antAb;
+    if (isQosData && mld.isAssociated() && n >= 26u) {
+        const uint8_t qosTid = uint8_t(bytes[24] & 0x0fu);
+        for (unsigned i = 0; i < 4; ++i) {
+            if (dataTxQueue[i].isActive() && dataTxTid[i] == qosTid) {
+                return dataTxQueue[i].submit(pci, t, bytes, uint16_t(n), 0u, flags, 0);
+            }
+        }
+        return Offer::Drop;
     }
-    bz::TxQueue &q = (isQosData && mld.isAssociated() && dataTxQueue.isActive()) ? dataTxQueue : txQueue;
-    return q.submit(pci, t, bytes, uint16_t(n), rate, flags, 0);
+    return txQueue.submit(pci, t, bytes, uint16_t(n), 0u, flags, 0);
 }
 
 bool Machine::clear() {
     if (!empty()) return false;
 #ifdef WA_AWDL
-    // Tear down AWDL LINK 3 (and its TVQM queue) before station PHY 0 is removed.
-    if (awdl.hasLink() && !leaveAwdlChannel()) return false;
+    if ((rocPending || rocActive || rocNeedsRemove || auxStaInstalled) && !stopAwdlRoc()) {
+        return false;
+    }
 #endif
     // Remove dynamic TVQM queues BEFORE MldController::clear() sends STA_REMOVE(0).
-    const bool qDataOk = freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be);
-    const bool qMgmtOk = freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt);
-    return mld.clear() && qDataOk && qMgmtOk;
+    bool queuesOk = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (dataTxQueue[i].isActive()) {
+            queuesOk = freeFwTxQueue(dataTxQueue[i], 1u << 0, dataTxTid[i]) && queuesOk;
+        }
+    }
+    queuesOk = freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt) && queuesOk;
+    if (!mld.clear()) return false;
+    if (!faulted && cmdRing.pending() && !waitCmdAck(mld.lastCommandSeq())) return false;
+    return queuesOk;
 }
 
 bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) {
@@ -784,7 +933,9 @@ Submission Machine::startScan(const ScanWork &work) {
     if (!ready || faulted) return Submission::Fault;
     if (work.home.primary && !card.region.permits(work.home)) return Submission::Refused;
 #ifdef WA_AWDL
-    if (awdl.hasLink() && !leaveAwdlChannel()) return Submission::Fault;
+    if ((rocPending || rocActive || rocNeedsRemove || auxStaInstalled) && !stopAwdlRoc()) {
+        return Submission::Fault;
+    }
 #endif
     uint16_t seq = 0;
     const Submission sub =
@@ -800,11 +951,6 @@ bool Machine::cancelScan(uint64_t id) {
 }
 
 #ifdef WA_AWDL
-bool Machine::leaveAwdlChannel() {
-    const bool qOk = freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be);
-    return awdl.leaveChannel() && qOk;
-}
-
 bool Machine::installAuxSta(const MacAddress &) {
     if (auxStaInstalled) return true;
     // Verified against Linux mld/sta.c:1072-1082,1207-1212: AUX_STA_CMD sets only sta_id and
@@ -837,6 +983,74 @@ bool Machine::removeAuxSta() {
     return qOk && rmOk;
 }
 
+bool Machine::startAwdlRoc(ChannelSpec target, uint32_t durationMs) {
+    // Verified against Linux mld/roc.c:120-148: add AUX_STA 11 + TVQM TID 8 per ROC session,
+    // then submit ROC_CMD (0x03/0x0e, v6) to resume AUX_STA 11 on the 20 MHz target channel.
+    if (!awdl.hasIdentity() || target.widthMHz != 20) return false;
+    bz::FwChannelInfo ci{};
+    if (!bz::encodeChannelInfo(target, ci)) return false;
+    if (!installAuxSta(awdl.identityMac())) return false;
+
+    uint32_t durTu = uint32_t((uint64_t(durationMs) * 1000u) / 1024u);
+    if (durTu < 10u) durTu = 10u;
+    if (durTu > 10000u) durTu = 10000u;
+
+    bz::RocCmdV6 req{};
+    req.action = uint32_t(bz::CtxtAction::Add);
+    req.activity = bz::roc_activity::hotspot;
+    req.staId = bz::awdl_id::auxStaId;
+    req.channelInfo = ci;
+    __builtin_memcpy(req.nodeAddr, awdl.identityMac().bytes, 6);
+    req.maxDelay = bz::auxRocMaxDelayTu;
+    req.duration = durTu;
+
+    // Mark pending BEFORE sendSyncCmd so an immediate ROC_NOTIF during polling is captured.
+    rocPending = true;
+    rocActive = false;
+    rocNeedsRemove = true;
+    rocChannel = target;
+    uint32_t rspLen = 0;
+    if (!sendSyncCmd(bz::mld_cmd::grpMacConf, bz::mld_cmd::rocCmd,
+                     &req, sizeof(req), nullptr, 0, rspLen)) {
+        rocPending = false;
+        rocActive = false;
+        rocNeedsRemove = false;
+        rocChannel = {};
+        removeAuxSta();
+        return false;
+    }
+    return true;
+}
+
+bool Machine::stopAwdlRoc() {
+    // Verified against Linux mld/roc.c:175-219: cancel active ROC (if needed), flush any pending
+    // AUX_STA TX via TXPATH_FLUSH (0x01/0x1e) reclaiming unsent slots, then remove AUX_STA 11.
+    bool ok = true;
+    if (rocPending || rocActive || rocNeedsRemove) {
+        bz::RocCmdV6 req{};
+        req.action = uint32_t(bz::CtxtAction::Remove);
+        req.activity = bz::roc_activity::hotspot;
+        uint32_t rspLen = 0;
+        ok = !faulted && sendSyncCmd(bz::mld_cmd::grpMacConf, bz::mld_cmd::rocCmd,
+                                     &req, sizeof(req), nullptr, 0, rspLen);
+    }
+    rocPending = false;
+    rocActive = false;
+    rocNeedsRemove = false;
+    rocChannel = {};
+
+    if (auxStaInstalled) {
+        if (!directAuxQueue.empty()) {
+            if (!faulted) ok = flushStaTxqs(bz::awdl_id::auxStaId) && ok;
+            if (!directAuxQueue.empty()) {
+                directAuxQueue.reclaimAll(TxResult::Failed, &Machine::txReclaimEntry, this);
+            }
+        }
+        ok = removeAuxSta() && ok;
+    }
+    return ok;
+}
+
 bool Machine::acceptsVisit(ChannelSpec home, const VisitPlan &plan, bool) const {
     const uint64_t stop = visitStopAt(home, plan);
     return stop > plan.start && (stop - plan.start) >= minUsableVisitUs;
@@ -851,7 +1065,7 @@ SettingResult Machine::identity(const MacAddress &local, bool on) {
         uint16_t macSeq = 0;
         const SettingResult res = awdl.setIdentity(local, true, &macSeq);
         if (res.state != Setting::Applied) return res;
-        if (!waitCmdAck(macSeq) || !installAuxSta(local)) {
+        if (!waitCmdAck(macSeq)) {
             uint16_t rmSeq = 0;
             if (!faulted && awdl.setIdentity(local, false, &rmSeq).state == Setting::Applied) {
                 waitCmdAck(rmSeq);
@@ -860,9 +1074,7 @@ SettingResult Machine::identity(const MacAddress &local, bool on) {
         }
         return res;
     }
-    if (!directAuxQueue.empty() || !directTxQueue.empty()) return {Setting::Refused};
-    if (awdl.hasLink() && !leaveAwdlChannel()) return {Setting::Fault};
-    if (!removeAuxSta()) return {Setting::Fault};
+    if (!stopAwdlRoc()) return {Setting::Fault};
     uint16_t rmSeq = 0;
     const SettingResult res = awdl.setIdentity(local, false, &rmSeq);
     if (res.state == Setting::Applied && !waitCmdAck(rmSeq)) return {Setting::Fault};
@@ -877,8 +1089,7 @@ Submission Machine::begin(const VisitRequest &request) {
     if (directVisit.id || !request.id || !request.plan.scope.valid() || !awdl.hasIdentity() ||
         scanner.isRunning() || request.home != session.station().home() ||
         !permits(request.plan.channel, false) || stop <= now || (stop - now) < minUsableVisitUs ||
-        (linked && (!session.online() || !permits(request.home, false) ||
-                    request.plan.channel.primary == request.home.primary))) {
+        (linked && (!session.online() || !card.region.permits(request.home)))) {
         return Submission::Refused;
     }
     directVisit = request;
@@ -905,19 +1116,14 @@ void Machine::closed(uint64_t id) {
 }
 
 bool Machine::finishVisit() {
-    if (!directAuxQueue.empty() || !directTxQueue.empty()) return true;
-    const ChannelSpec home = directVisit.home;
-    const ChannelSpec listening = home.primary ? ChannelSpec{} : visitTuned;
-    if (home.primary && awdl.hasLink()) {
-        // Returning from off-home MCC excursion: release TVQM queue + PHY 2 / LINK 3 / STA 10.
-        if (!leaveAwdlChannel()) {
-            faulted = true;
-            return false;
-        }
+    if (!stopAwdlRoc()) {
+        faulted = true;
+        return false;
     }
+    const ChannelSpec home = directVisit.home;
     visitTuned = {};
     visitRestored = true;
-    return session.returnedVisit(directVisit.id, home, listening);
+    return session.returnedVisit(directVisit.id, home, {});
 }
 
 bool Machine::progressVisit(uint64_t now) {
@@ -928,22 +1134,17 @@ bool Machine::progressVisit(uint64_t now) {
     }
     if (visitTuned.primary) return true;
 
-    const ChannelSpec target = directVisit.plan.channel;
-    const bool reuseStandalone = !directVisit.home.primary && directVisit.retained == target &&
-                                 awdl.hasLink() && awdl.channel() == target;
-    if (!reuseStandalone) {
-        if (!directAuxQueue.empty() || !directTxQueue.empty()) return true;
-        if (directTxQueue.isActive() &&
-            !freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
+    if (!rocPending && !rocActive) {
+        const uint32_t durMs = uint32_t((stopUs - stamp + 999u) / 1000u);
+        if (!startAwdlRoc(directVisit.plan.channel, durMs)) {
             faulted = true;
             return false;
         }
-        if (!awdl.tune(target, directVisit.home)) {
-            faulted = true;
-            return false;
-        }
+        if (visitReturning) return finishVisit();
     }
-    visitTuned = target;
+    if (!rocActive) return true;
+
+    visitTuned = rocChannel;
     const uint64_t applied = watch.observed(now);
     if (applied >= stopUs || !session.readyVisit(directVisit.id, visitTuned, applied, stopUs)) {
         return finishVisit();
@@ -951,105 +1152,49 @@ bool Machine::progressVisit(uint64_t now) {
     return true;
 }
 
-PeerReply Machine::bindPeer(const PeerIdentity &peer) {
-    if (!ready || faulted || scanner.isRunning()) return PeerResult::Refused;
-    return awdl.bindPeer(peer);
+PeerReply Machine::bindPeer(const PeerIdentity &) {
+    return PeerResult::Refused;
 }
 
-PeerReply Machine::releasePeer(const PeerIdentity &peer) {
-    if (!ready || faulted) return PeerResult::Fault;
-    const bool directEmpty = directAuxQueue.empty() && directTxQueue.empty();
-    const bool isActive = awdl.hasActiveSta() &&
-                          awdl.activeFlow().owner == peer.flow.owner &&
-                          awdl.activeFlow().path == peer.flow.path;
-    if (isActive) {
-        if (!directEmpty) return PeerResult::Pending;
-        if (!freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
-            return PeerResult::Fault;
-        }
-    }
-    return awdl.releasePeer(peer, directEmpty);
+PeerReply Machine::releasePeer(const PeerIdentity &) {
+    return {PeerResult::Applied, false, 0, ScanRetention::Detach, PeerScope::Station, false};
 }
 
-bool Machine::peerReady(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) const {
-    const ChannelSpec actual = directVisit.id ? visitTuned : session.station().home();
-    return ready && !faulted && !visitReturning && !scanner.isRunning() && actual.primary &&
-           actual == window && directTxQueue.isActive() && awdl.peerReady(peer, window, phy);
+bool Machine::peerReady(const PeerIdentity &, ChannelSpec, const LinkPhy &) const {
+    return false;
 }
 
-PeerReply Machine::preparePeer(const PeerIdentity &peer, ChannelSpec window, const LinkPhy &phy) {
-    if (!ready || faulted || scanner.isRunning()) return PeerResult::Refused;
-    const ChannelSpec actual = directVisit.id ? visitTuned : session.station().home();
-    if (!actual.primary || actual != window || visitReturning) return PeerResult::Pending;
-    const bool directEmpty = directAuxQueue.empty() && directTxQueue.empty();
-    const bool sameActivePeer = awdl.hasActiveSta() &&
-                                awdl.activeFlow().owner == peer.flow.owner &&
-                                awdl.activeFlow().path == peer.flow.path;
-    const bool willRemoveSta =
-        awdl.hasActiveSta() && (!awdl.hasLink() || awdl.channel() != window || !sameActivePeer);
-    if (willRemoveSta) {
-        if (!directEmpty) return PeerResult::Pending;
-        if (!freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
-            return PeerResult::Fault;
-        }
-    }
-    const PeerReply reply = awdl.preparePeer(peer, window, session.station().home(), phy, directEmpty);
-    if (reply.result == PeerResult::Applied && awdl.hasActiveSta() && !directTxQueue.isActive()) {
-        if (!allocFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
-            return PeerResult::Fault;
-        }
-    }
-    return reply;
+PeerReply Machine::preparePeer(const PeerIdentity &, ChannelSpec, const LinkPhy &) {
+    return PeerResult::Refused;
 }
 
 Offer Machine::transmitDirect(Ticket task, uint64_t deadline, ChannelSpec where,
                               const uint8_t *bytes, unsigned n) {
     if (!ready || faulted) return Offer::Fault;
-    const ChannelSpec current = directVisit.id ? visitTuned : session.station().home();
     const uint8_t use = (task.kind == Kind::Network || task.kind == Kind::Action) ? VisitScope::data :
                         task.kind == Kind::Announcement ? VisitScope::announce :
                         task.kind == Kind::UnicastMI ? VisitScope::indication : VisitScope::group;
     if (!bytes || n < 10u || n > bz::TxQueue::maxFrameBytes || !awdl.hasIdentity() ||
-        scanner.isRunning() || visitReturning || current != where) {
+        scanner.isRunning() || !directVisit.id || !rocActive || visitReturning ||
+        visitTuned != where || !directAuxQueue.isActive()) {
         return Offer::Drop;
     }
-    if (directVisit.id) {
-        if (!directVisit.plan.scope.allows(use)) return Offer::Drop;
-        if (task.kind != Kind::Network && task.kind != Kind::Action &&
-            task.owner != directVisit.plan.scope.session) {
-            return Offer::Drop;
-        }
-        if (deadline > stopUs) deadline = stopUs;
-    } else if (!session.online()) {
+    if (!directVisit.plan.scope.allows(use)) return Offer::Drop;
+    if (task.kind != Kind::Network && task.kind != Kind::Action &&
+        task.owner != directVisit.plan.scope.session) {
         return Offer::Drop;
     }
+    if (deadline > stopUs) deadline = stopUs;
 
     const uint64_t now = watch.observed(polledUs);
     if (now >= deadline) return Offer::Busy;
 
-    // On same-channel home operation, lazily bind virtual BSS_STA LINK 3 to Station PHY 0.
-    if (!directVisit.id && (!awdl.hasLink() || awdl.channel() != where)) {
-        if (directTxQueue.isActive() &&
-            !freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be)) {
-            return Offer::Fault;
-        }
-        if (!awdl.tune(where, where)) return Offer::Fault;
-    }
-
-    // All AWDL frames are unencrypted; announcements/MIs/multicast use internal AUX STA 11
-    // (TID 15, explicit basic rate), while active STA 10 unicast data uses peer TVQM queue + TLC v6.
-    uint16_t flags = bz::tx_flags::encryptDis;
-    uint32_t rate = 0;
-    const bool tlcData = task.kind == Kind::Network && awdl.hasActiveSta() &&
-                         directTxQueue.isActive() &&
-                         awdl.activeFlow().owner == task.owner &&
-                         awdl.activeFlow().path.peer == task.path.peer;
-    if (!tlcData) {
-        flags |= bz::tx_flags::highPri | bz::tx_flags::cmdRate;
-        rate = ((where.band == 2) ? bz::rate_v2::modCck : bz::rate_v2::modOfdm) | bz::rate_v2::antAb;
-        return directAuxQueue.submit(pci, task, bytes, uint16_t(n), rate, flags, 0);
-    }
-    return directTxQueue.submit(pci, task, bytes, uint16_t(n), rate, flags, 0);
+    // Verified against Linux mld/tx.c:580,740-750: AUX_STA explicit-rate TX uses encryptDis | cmdRate
+    // with single management antenna (antA) and lowest basic rate for band.
+    const uint16_t flags = bz::tx_flags::encryptDis | bz::tx_flags::cmdRate;
+    const uint32_t rate = ((where.band == 2) ? bz::rate_v2::modCck : bz::rate_v2::modOfdm) |
+                          bz::rate_v2::antA;
+    return directAuxQueue.submit(pci, task, bytes, uint16_t(n), rate, flags, 0);
 }
 #endif
 
@@ -1073,9 +1218,7 @@ bool Machine::shutdown(Cause reason) {
 #ifdef WA_AWDL
     bool awdlClosed = true;
     if (ready && !faulted) {
-        awdlClosed = freeFwTxQueue(directTxQueue, 1u << bz::awdl_id::primaryStaId, bz::txq_tid::be) &&
-                     awdlClosed;
-        awdlClosed = removeAuxSta() && awdlClosed;
+        awdlClosed = stopAwdlRoc() && awdlClosed;
         awdlClosed = awdl.close() && awdlClosed;
     }
 #else
@@ -1083,7 +1226,11 @@ bool Machine::shutdown(Cause reason) {
 #endif
     bool closed = true;
     if (ready && !faulted) {
-        closed = freeFwTxQueue(dataTxQueue, 1u << 0, bz::txq_tid::be) && closed;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (dataTxQueue[i].isActive()) {
+                closed = freeFwTxQueue(dataTxQueue[i], 1u << 0, dataTxTid[i]) && closed;
+            }
+        }
         closed = freeFwTxQueue(txQueue, 1u << 0, bz::txq_tid::mgmt) && closed;
         closed = mld.closeStationMac() && closed;
     }
@@ -1099,16 +1246,19 @@ bool Machine::shutdown(Cause reason) {
     }
     const bool stopped = quiesced && boot.release();
 #ifdef WA_AWDL
-    directTxQueue.reset();
     directAuxQueue.reset();
     auxStaInstalled = false;
+    rocPending = false;
+    rocActive = false;
+    rocNeedsRemove = false;
+    rocChannel = {};
     directVisit = {};
     stopUs = 0;
     visitTuned = {};
     visitReturning = false;
     visitRestored = false;
 #endif
-    dataTxQueue.reset();
+    for (auto &q : dataTxQueue) q.reset();
     txQueue.reset();
     rxRing.reset();
     cmdRing.reset();

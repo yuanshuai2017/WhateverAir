@@ -123,7 +123,7 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
 
     const uint32_t bwCode = (desc.rateNFlags & rate_v2::chanWidthMask) >> rate_v2::chanWidthPos;
     out.widthMHz = (bwCode <= 3u) ? uint8_t(20u << bwCode) : 20u;
-    out.streams = (mod >= rate_v2::modHt && (desc.rateNFlags & rate_v2::nssMskV2)) ? 2u : 1u;
+    out.streams = (mod >= rate_v2::modHt && (desc.rateNFlags & rate_v2::nssMskV3)) ? 2u : 1u;
 
     out.gp2Tick = desc.gp2OnAirRise;
     out.moment = clock.observe(nowUs, desc.gp2OnAirRise, desc.gp2OnAirRise != 0);
@@ -150,6 +150,7 @@ bool TxQueue::init() {
         slots[i] = {};
     }
     writePtr = 0;
+    readPtr = 0;
     pendingCount = 0;
     allocated = true;
     active = false;
@@ -160,6 +161,7 @@ void TxQueue::activate(uint32_t fwQueueId, uint32_t initialWritePtr) {
     if (!allocated || !fwQueueId) return;
     queueId = fwQueueId;
     writePtr = initialWritePtr & (capacity - 1u);
+    readPtr = writePtr;
     pendingCount = 0;
     for (auto &s : slots) s = {};
     __builtin_memset(bcTbl.cpu, 0, bcTblBytes);
@@ -170,6 +172,7 @@ void TxQueue::deactivate() {
     active = false;
     queueId = 0;
     writePtr = 0;
+    readPtr = 0;
     pendingCount = 0;
     for (auto &s : slots) s = {};
 }
@@ -183,6 +186,7 @@ void TxQueue::reset() {
     dma.free(tfdRing);
     queueId = 0;
     writePtr = 0;
+    readPtr = 0;
     pendingCount = 0;
     allocated = false;
     active = false;
@@ -196,7 +200,8 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     if (!hdrLen || (hdrLen & 1u) != 0u) return Offer::Drop;
     const uint32_t pad = (hdrLen % 4u) ? 2u : 0u;
     if (uint32_t(frameLen) + pad > maxFrameBytes) return Offer::Drop;
-    if (pendingCount >= capacity || slots[writePtr].active) return Offer::Busy;
+    // Keep at least 1 ring slot unused so writePtr == readPtr uniquely indicates empty.
+    if (pendingCount >= capacity - 1u || slots[writePtr].active) return Offer::Busy;
 
     const uint32_t slot = writePtr;
     const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
@@ -276,6 +281,9 @@ bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outRes
     const bool mcast = slots[slot].multicast;
     slots[slot] = {};
     --pendingCount;
+    while (readPtr != writePtr && !slots[readPtr].active) {
+        readPtr = (readPtr + 1u) % capacity;
+    }
 
     const uint16_t st = rsp.status.status & tx_status::mask;
     if (st == tx_status::success || st == tx_status::directDone) {
@@ -284,6 +292,37 @@ bool TxQueue::complete(const RxMessage &msg, Ticket &outTicket, TxResult &outRes
         outResult = TxResult::Failed;
     }
     return true;
+}
+
+uint32_t TxQueue::reclaimUpTo(uint32_t nextReadIdx, TxResult defaultResult,
+                              void (*cb)(void *, Ticket, TxResult), void *ctx) {
+    if (!allocated || !active || nextReadIdx >= capacity) return 0u;
+    const uint32_t distTotal = (writePtr - readPtr) & (capacity - 1u);
+    const uint32_t distTarget = (nextReadIdx - readPtr) & (capacity - 1u);
+    if (distTarget > distTotal) return 0u;
+
+    uint32_t reclaimed = 0u;
+    while (readPtr != nextReadIdx) {
+        const uint32_t idx = readPtr;
+        readPtr = (readPtr + 1u) % capacity;
+        if (!slots[idx].active) continue;
+        const Ticket tkt = slots[idx].ticket;
+        const bool mcast = slots[idx].multicast;
+        slots[idx] = {};
+        --pendingCount;
+        ++reclaimed;
+        if (cb) {
+            const TxResult res = (defaultResult == TxResult::Confirmed && mcast)
+                ? TxResult::Sent
+                : defaultResult;
+            cb(ctx, tkt, res);
+        }
+    }
+    return reclaimed;
+}
+
+uint32_t TxQueue::reclaimAll(TxResult result, void (*cb)(void *, Ticket, TxResult), void *ctx) {
+    return reclaimUpTo(writePtr, result, cb, ctx);
 }
 
 } // namespace wa::intel::bz

@@ -45,7 +45,7 @@ int main() {
             desc.channel = 149;
             desc.energyA = 48;
             desc.energyB = 50;
-            desc.rateNFlags = rate_v2::modHe | (2u << rate_v2::chanWidthPos) | rate_v2::nssMskV2;
+            desc.rateNFlags = rate_v2::modHe | (2u << rate_v2::chanWidthPos) | rate_v2::nssMskV3;
             desc.gp2OnAirRise = uint32_t(nowUs);
             memcpy(buf.data(), &desc, sizeof(desc));
             uint8_t *dst = buf.data() + sizeof(desc);

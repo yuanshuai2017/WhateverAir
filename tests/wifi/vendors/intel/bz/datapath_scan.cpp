@@ -148,7 +148,7 @@ void testRxMpduAndGp2Clock() {
     desc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::srcStaFound |
                   rx_status::keyValid | rx_status::icvOk | rx_status::micOk |
                   rx_status::secCcm | rx_status::decrypted | (3u << 24);
-    desc.rateNFlags = rate_v2::modHe | rate_v2::nssMskV2 | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
+    desc.rateNFlags = rate_v2::modHe | rate_v2::nssMskV3 | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
     desc.energyA = 55;
     desc.energyB = 49;
     desc.channel = 149;
@@ -176,6 +176,17 @@ void testRxMpduAndGp2Clock() {
     assert(out.ccmpKeyId == 2 && out.ccmpPn == 0x001122334455ULL);
     assert(out.phyMode == wa::PhyMode::He && out.widthMHz == 80 && out.streams == 2);
     assert(out.moment.source == wa::RxMoment::Arrival && out.moment.us == 5000000ULL);
+
+    // 1z. Rate v3 NSS bit is BIT(5) (0x20), NOT v2 BIT(4) (0x10, which is MCS bit 4 on c110)!
+    {
+        desc.rateNFlags = rate_v2::modHe | 0x10u | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
+        memcpy(buf, &desc, sizeof(desc));
+        DecodedRxMpdu v3Check{};
+        assert(decodeRxMpdu(buf, sizeof(buf), 5000100ULL, clk, v3Check));
+        assert(v3Check.streams == 1 && "Rate v3 BIT(4) must not be misread as 2x2 NSS");
+        desc.rateNFlags = rate_v2::modHe | rate_v2::nssMskV3 | (2u << rate_v2::chanWidthPos) | rate_v2::antAb;
+        memcpy(buf, &desc, sizeof(desc));
+    }
 
     // 1a. Management Beacon with 4-byte trailing FCS (BE200 RADA disabled on mgmt, mld/rx.c:2229-2246).
     {
@@ -299,6 +310,39 @@ void testTxQueueGen3() {
     msg.notification = true;
     assert(txq.complete(msg, doneTkt, res));
     assert(doneTkt.serial == 8 && res == wa::TxResult::Failed);
+
+    // Multi-slot reclaimUpTo() across ring wrap-around (254 -> 255 -> 0 -> 1) + out-of-range guard + reclaimAll().
+    {
+        txq.deactivate();
+        txq.activate(fwQid, 254u);
+        pci.attachQueue(fwQid, txq.dmaAddr(), TxQueue::capacity, txq.bcTblDma(), 254u);
+        uint8_t mcastFrame[36]{};
+        mcastFrame[0] = 0x88;
+        mcastFrame[4] = 0xff; // Multicast receiver
+        assert(txq.submit(pci, {42, 100, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.submit(pci, {42, 101, wa::Kind::Network}, mcastFrame, sizeof(mcastFrame), 0, 0) == wa::Offer::Queued);
+        assert(txq.submit(pci, {42, 102, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.submit(pci, {42, 103, wa::Kind::Network}, frame, sizeof(frame), 0, 0) == wa::Offer::Queued);
+        assert(txq.pending() == 4);
+
+        struct Rec { std::vector<std::pair<uint32_t, wa::TxResult>> items; } rec;
+        auto cb = [](void *ctx, wa::Ticket t, wa::TxResult r) {
+            static_cast<Rec *>(ctx)->items.push_back({t.serial, r});
+        };
+        // Out-of-range nextReadIdx (index 5 is ahead of writePtr 2) MUST reclaim 0.
+        assert(txq.reclaimUpTo(5u, wa::TxResult::Confirmed, cb, &rec) == 0 && txq.pending() == 4);
+        // Reclaim slots 254, 255, 0 (up to nextReadIdx=1) with Confirmed (mcast maps to Sent).
+        assert(txq.reclaimUpTo(1u, wa::TxResult::Confirmed, cb, &rec) == 3 && txq.pending() == 1);
+        assert(rec.items.size() == 3);
+        assert(rec.items[0].first == 100 && rec.items[0].second == wa::TxResult::Confirmed);
+        assert(rec.items[1].first == 101 && rec.items[1].second == wa::TxResult::Sent);
+        assert(rec.items[2].first == 102 && rec.items[2].second == wa::TxResult::Confirmed);
+
+        // Flush remaining slot 1 via reclaimAll(Failed).
+        rec.items.clear();
+        assert(txq.reclaimAll(wa::TxResult::Failed, cb, &rec) == 1 && txq.empty());
+        assert(rec.items.size() == 1 && rec.items[0].first == 103 && rec.items[0].second == wa::TxResult::Failed);
+    }
 
     txq.deactivate();
     assert(!txq.isActive());

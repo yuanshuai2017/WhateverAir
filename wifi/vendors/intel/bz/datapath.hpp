@@ -60,7 +60,7 @@ constexpr uint32_t modHt = 2u << modTypePos;
 constexpr uint32_t modVht = 3u << modTypePos;
 constexpr uint32_t modHe = 4u << modTypePos;
 constexpr uint32_t modEht = 5u << modTypePos;
-constexpr uint32_t nssMskV2 = 0x10u;
+constexpr uint32_t nssMskV3 = 0x20u; // RATE_MCS_NSS_MSK in v3 rate_n_flags (fw/api/rs.h:642)
 constexpr uint32_t chanWidthPos = 11u;
 constexpr uint32_t chanWidthMask = 0x7u << chanWidthPos;
 constexpr uint32_t antA = 1u << 14;
@@ -118,6 +118,35 @@ struct __attribute__((packed)) TxRespV9 {
     AggTxStatus status;
 };
 static_assert(sizeof(TxRespV9) == 44);
+
+// Verified against Linux fw/api/tx.h (COMPRESSED_BA_TFD_API_S_VER_1 & COMPRESSED_BA_RES_API_S_VER_7).
+struct __attribute__((packed)) CompressedBaTfd {
+    uint16_t qNum;
+    uint16_t tfdIndex;
+    uint8_t scdQueue;
+    uint8_t tid;
+    uint8_t reserved[2];
+};
+static_assert(sizeof(CompressedBaTfd) == 8);
+
+struct __attribute__((packed)) CompressedBaNotif {
+    uint32_t flags;
+    uint8_t staId;
+    uint8_t reducedTxp;
+    uint8_t tlcRateInfo;
+    uint8_t retryCnt;
+    uint32_t queryByteCnt;
+    uint16_t queryFrameCnt;
+    uint16_t txed;
+    uint16_t done;
+    uint8_t rtsRetryCnt;
+    uint8_t reserved;
+    uint32_t wirelessTime;
+    uint32_t txRate;
+    uint16_t tfdCnt;
+    uint16_t raTidCnt;
+};
+static_assert(sizeof(CompressedBaNotif) == 32);
 
 struct __attribute__((packed)) RxMpduDescV3 {
     // DW2..DW6 common header (20 B)
@@ -242,6 +271,7 @@ private:
     DmaBlock buffers[capacity]{};
     Slot slots[capacity]{};
     uint32_t writePtr = 0;
+    uint32_t readPtr = 0;
     uint32_t pendingCount = 0;
     bool allocated = false;
     bool active = false;
@@ -258,6 +288,9 @@ public:
     Offer submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t frameLen,
                  uint32_t rateNFlags, uint16_t flags, uint32_t gp2Timestamp = 0);
     bool complete(const RxMessage &msg, Ticket &outTicket, TxResult &outResult);
+    uint32_t reclaimUpTo(uint32_t nextReadIdx, TxResult defaultResult,
+                         void (*cb)(void *, Ticket, TxResult), void *ctx);
+    uint32_t reclaimAll(TxResult result, void (*cb)(void *, Ticket, TxResult), void *ctx);
 
     uint64_t dmaAddr() const { return tfdRing.io; }
     uint64_t bcTblDma() const { return bcTbl.io; }

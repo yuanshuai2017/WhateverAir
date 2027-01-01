@@ -103,7 +103,7 @@ class SimBe200Air final : public Pci {
         uint64_t bcDma = 0;
         uint32_t readPtr = 0;
     };
-    SimTxq txqs[8]{};
+    SimTxq txqs[12]{};
     uint32_t nextQid = 32;
     uint32_t nextInitPtr = 3;
 
@@ -112,6 +112,7 @@ public:
     const uint8_t staMac[6] = {0x02, 0xbe, 0x20, 0x00, 0x00, 0x77};
     bool secureAp = false;
     bool wmmAp = false;
+    bool useBaNotifForQos = false;
     bool assertOnPhyCfg = false;
     uint8_t wmmCount = 0;
     bool kickSeen = false;
@@ -132,6 +133,7 @@ public:
     unsigned scdAddCount = 0;
     unsigned scdRemoveCount = 0;
     unsigned qosDataTxCount = 0;
+    unsigned qosVoTxCount = 0;
     unsigned mgmtTxCount = 0;
     unsigned macRemoveCount = 0;
     unsigned macAddCount = 0;
@@ -140,6 +142,10 @@ public:
     bool link0Active = false;
     unsigned linkModifyCount = 0;
     unsigned staTlcCount = 0;
+    unsigned sessionProtAddCount = 0;
+    unsigned sessionProtRemoveCount = 0;
+    bool sessionProtActive = false;
+    uint32_t lastStaMfp = 0;
     LinkConfigCmd lastLinkModify{};
     std::vector<SecKeyCapture> secKeys;
     std::vector<TxCapture> txFrames;
@@ -493,7 +499,9 @@ public:
                 continue;
             }
 
-            uint32_t ok = 0;
+            uint32_t ok = (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::sessionProtection)
+                              ? 1u
+                              : 0u;
             if (!(assertOnPhyCfg && wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyConfig)) {
                 injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
             }
@@ -565,6 +573,26 @@ public:
                 memcpy(&pwr, buf + sizeof(wh), sizeof(pwr));
                 assert(pwr.flags == 0u);
                 powerTableSeen = true;
+            } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staConfig) {
+                StaCfgCmd sc{};
+                assert(wh.length == sizeof(sc));
+                memcpy(&sc, buf + sizeof(wh), sizeof(sc));
+                if (sc.staId == 0u) lastStaMfp = sc.mfp;
+            } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::sessionProtection) {
+                SessionProtCmd sp{};
+                assert(wh.length == sizeof(sp));
+                memcpy(&sp, buf + sizeof(wh), sizeof(sp));
+                assert(sp.idAndColor == 0u && sp.confId == session_prot_conf::assoc);
+                if (sp.action == uint32_t(CtxtAction::Add)) {
+                    ++sessionProtAddCount;
+                    sessionProtActive = true;
+                    SessionProtNotif sn{0u, 1u, 1u, session_prot_conf::assoc};
+                    injectRx(mld_cmd::grpMacConf, mld_cmd::sessionProtNotif, 0, seqRxNotificationBit,
+                             reinterpret_cast<const uint8_t *>(&sn), sizeof(sn));
+                } else if (sp.action == uint32_t(CtxtAction::Remove)) {
+                    ++sessionProtRemoveCount;
+                    sessionProtActive = false;
+                }
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staRemove) {
                 RemoveStaCmd rm{};
                 memcpy(&rm, buf + sizeof(wh), sizeof(rm));
@@ -665,7 +693,11 @@ public:
             uint16_t bcEnt = 0;
             memcpy(&bcEnt, bcTbl + q->readPtr * sizeof(uint16_t), sizeof(bcEnt));
             assert(bcEnt == uint16_t(tc.len & 0x3fffu) && "BZ byte-count table entry mismatch");
+            // Verified against Linux mld/tx.c:740-750: Station STA 0 MUST let FW TLC choose rate (never cmdRate)!
+            assert((tc.flags & tx_flags::cmdRate) == 0 && tc.rateNFlags == 0u &&
+                   "Station STA 0 TX_CMD must never set cmdRate");
             if (q->tid == txq_tid::be) ++qosDataTxCount;
+            else if (q->tid == 6u) ++qosVoTxCount;
             else ++mgmtTxCount;
 
             const uint32_t mhBytes = ((tc.offloadAssist >> 8) & 0x1fu) * 2u;
@@ -678,15 +710,36 @@ public:
             dot11.reserve(tc.len);
             dot11.insert(dot11.end(), rawFrame, rawFrame + mhBytes);
             dot11.insert(dot11.end(), rawFrame + mhBytes + padBytes, rawFrame + tc.len + padBytes);
+            if (dot11[0] == 0x88 && dot11.size() >= 26) {
+                const uint8_t qosTid = uint8_t(dot11[24] & 0x0fu);
+                assert(q->tid == qosTid && "QoS Data 802.11 TID must match TVQM queue TID!");
+            }
             txFrames.push_back({hdr.sequence, tc.flags, tc.offloadAssist, tc.len, dot11});
 
-            TxRespV9 rsp{};
-            rsp.frameCount = 1;
-            rsp.txQueue = uint16_t(qid);
-            rsp.status.status = tx_status::success;
-            rsp.status.sequence = hdr.sequence;
-            injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
-                     reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+            const uint32_t nextRead = (q->readPtr + 1u) % TxQueue::capacity;
+            if (useBaNotifForQos && dot11[0] == 0x88) {
+                struct __attribute__((packed)) SingleBaNotif {
+                    CompressedBaNotif hdr;
+                    CompressedBaTfd tfd;
+                } ba{};
+                ba.hdr.staId = 0;
+                ba.hdr.txed = 1;
+                ba.hdr.done = 1;
+                ba.hdr.tfdCnt = 1;
+                ba.tfd.qNum = uint16_t(qid);
+                ba.tfd.tfdIndex = uint16_t(nextRead);
+                ba.tfd.tid = q->tid;
+                injectRx(cmdGroupLegacy, data_cmd::baNotifCmd, 0, seqRxNotificationBit,
+                         reinterpret_cast<const uint8_t *>(&ba), sizeof(ba));
+            } else {
+                TxRespV9 rsp{};
+                rsp.frameCount = 1;
+                rsp.txQueue = uint16_t(qid);
+                rsp.status.status = tx_status::success;
+                rsp.status.sequence = hdr.sequence;
+                injectRx(cmdGroupLegacy, data_cmd::txCmd, 0, hdr.sequence,
+                         reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+            }
 
             const uint8_t fc0 = dot11[0];
             if (fc0 == 0xb0) {
@@ -936,7 +989,9 @@ void testOpenStationLifecycle() {
         }
     }
     assert(host.joinedFlag && host.joinedAid == 5 && machine.session.online());
-    assert(machine.mldState().isAssociated() && pci.staTlcCount >= 1);
+    assert(machine.mldState().isAssociated() && pci.staTlcCount >= 2);
+    assert(pci.sessionProtAddCount == 1 && pci.sessionProtRemoveCount == 1 && !pci.sessionProtActive);
+    assert(pci.lastStaMfp == 0u && "Open AP bind() must clear STA mfp=0");
 
     // 3. Bidirectional Ethernet TX -> 802.11 (encryptDis set) -> Sim AP echo -> Host::ethernet!
     uint8_t eth[60]{};
@@ -988,6 +1043,7 @@ void testPersonalCcmpAndWmm() {
     SimBe200Air pci(dma);
     pci.secureAp = true;
     pci.wmmAp = true;
+    pci.useBaNotifForQos = true;
     RadioState radio(makeTestRegion());
     Control core{};
     assert(core.apply(Step::Init, 1));
@@ -1032,6 +1088,8 @@ void testPersonalCcmpAndWmm() {
         }
     }
     assert(host.joinedFlag && machine.session.online());
+    assert(pci.sessionProtAddCount == 1 && pci.sessionProtRemoveCount == 1 && !pci.sessionProtActive);
+    assert(pci.lastStaMfp == 0u && "PTK installation must clear STA mfp=0 on non-MFP WPA2 AP");
     // Both PTK (slot 0, no NO_TX) and GTK (slot 1, with NO_TX + MCAST_KEY) must be installed in FW.
     assert(pci.secKeys.size() == 2);
     assert(pci.secKeys[0].action == uint32_t(CtxtAction::Add) && pci.secKeys[0].keyId == 0 &&
@@ -1061,6 +1119,16 @@ void testPersonalCcmpAndWmm() {
     assert(dataTx.offloadAssist == ((13u << 8) | (1u << 13)) && "26-byte QoS header must set MH=13 + PAD");
     assert(host.rxEth.size() == 1 && host.rxEth[0].size() == sizeof(eth));
     assert(memcmp(host.rxEth[0].data() + 14, "CCMP_BE200!", 11) == 0);
+    assert(machine.totalTxPending() == 0 && "BA_NOTIF (0xc5) must reclaim QoS Data TX slot");
+
+    // Verify WMM Voice (TID 6) QoS Data routes to its own matching TID 6 TVQM queue & reclaims via BA_NOTIF!
+    const Flow voFlow{machine.session.station().id(), {Interface::Station, 0, 6}};
+    assert(machine.session.send(voFlow, now, eth, sizeof(eth)) == Offer::Queued);
+    for (int i = 0; i < 6 && host.rxEth.size() < 2; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(pci.qosVoTxCount == 1 && host.rxEth.size() == 2 && machine.totalTxPending() == 0);
 
     // Replay check: injecting same PN=10 again MUST be rejected by shared Replay tracker!
     std::vector<uint8_t> replayFrame = dataTx.dot11;
@@ -1082,7 +1150,7 @@ void testPersonalCcmpAndWmm() {
     const uint32_t ignoredBefore = machine.session.ignored;
     now += 5000;
     assert(machine.session.update(now));
-    assert(host.rxEth.size() == 1 && "Replayed, bad-MIC, and malformed-IV frames must not be delivered");
+    assert(host.rxEth.size() == 2 && "Replayed, bad-MIC, and malformed-IV frames must not be delivered");
     assert(machine.session.ignored == ignoredBefore + 2);
 
     // Dynamic WMM contention update via Beacon with new param_set_count (aifsnBe = 5).

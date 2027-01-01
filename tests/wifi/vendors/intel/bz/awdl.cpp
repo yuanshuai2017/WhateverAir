@@ -112,8 +112,7 @@ public:
                 }
                 CmdHeaderWide wh{};
                 memcpy(&wh, combined.data(), sizeof(wh));
-                // Enforce BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE (0x01/0x77)!
-                assert(!(wh.groupId == mld_cmd::grpMacConf && wh.cmd == 0x0e));
+                // Enforce BE200 FW red line: AwdlController must never touch POWER_TABLE (0x01/0x77).
                 assert(!(wh.groupId == mld_cmd::grpLong && wh.cmd == 0x77));
                 RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
                 rec.body.assign(combined.begin() + sizeof(wh), combined.begin() + sizeof(wh) + wh.length);

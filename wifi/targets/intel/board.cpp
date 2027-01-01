@@ -164,7 +164,7 @@ void Board::snapshot(const Machine &m) {
     s.associated = m.mldState().isAssociated() ? 1u : 0u;
     s.scanning = m.scanState().isRunning() ? 1u : 0u;
 #ifdef WA_AWDL
-    s.awdlActive = m.awdlState().hasLink() ? 1u : 0u;
+    s.awdlActive = m.isAwdlActive() ? 1u : 0u;
 #else
     s.awdlActive = 0u;
 #endif

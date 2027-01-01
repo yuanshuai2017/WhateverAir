@@ -27,11 +27,16 @@ constexpr uint8_t socConfig = 0x01;          // grpSystem, SOC_CONFIGURATION_CMD
 constexpr uint8_t initExtendedCfg = 0x03;    // grpSystem, INIT_EXTENDED_CFG_CMD (4 B)
 
 constexpr uint8_t phyContext = 0x08;         // grpLegacy -> wire grpLong 0x01, PHY_CONTEXT_CMD (32 B)
+constexpr uint8_t txPathFlush = 0x1e;        // grpLegacy -> wire grpLong 0x01, TXPATH_FLUSH (v2, 8 B req / 132 B rsp)
+constexpr uint8_t sessionProtection = 0x05;  // grpMacConf, SESSION_PROTECTION_CMD (v2, 24 B)
 constexpr uint8_t macConfig = 0x08;          // grpMacConf, MAC_CONFIG_CMD (56 B)
 constexpr uint8_t linkConfig = 0x09;         // grpMacConf, LINK_CONFIG_CMD (208 B)
 constexpr uint8_t staConfig = 0x0a;          // grpMacConf, STA_CONFIG_CMD (112 B)
 constexpr uint8_t auxSta = 0x0b;             // grpMacConf, AUX_STA_CMD (16 B)
 constexpr uint8_t staRemove = 0x0c;          // grpMacConf, STA_REMOVE_CMD (4 B)
+constexpr uint8_t rocCmd = 0x0e;             // grpMacConf, ROC_CMD (v6, 44 B)
+constexpr uint8_t rocNotif = 0xf8;           // grpMacConf notification, ROC_NOTIF (v1, 12 B)
+constexpr uint8_t sessionProtNotif = 0xfb;   // grpMacConf notification, SESSION_PROTECTION_NOTIF (v3, 16 B)
 
 constexpr uint8_t rfhQueueConfig = 0x0d;     // grpDataPath, RFH_QUEUE_CONFIG_CMD (4 B)
 constexpr uint8_t tlcConfig = 0x0f;          // grpDataPath, TLC_MNG_CONFIG_CMD (v6, 44 B)
@@ -87,6 +92,28 @@ constexpr uint32_t beaconTiming = 1u << 4;
 constexpr uint32_t heParams = 1u << 5;
 constexpr uint32_t bssColorDisable = 1u << 6;
 } // namespace link_modify
+
+namespace qos_flags {
+constexpr uint32_t updateEdca = 1u << 0; // MAC_QOS_FLG_UPDATE_EDCA
+constexpr uint32_t tgn = 1u << 1;        // MAC_QOS_FLG_TGN (11n/11ac/11ax QoS)
+} // namespace qos_flags
+
+namespace link_flags {
+constexpr uint32_t bssColorDis = 1u << 0; // LINK_FLG_BSS_COLOR_DIS
+} // namespace link_flags
+
+namespace roc_activity {
+constexpr uint32_t hotspot = 0;  // ROC_ACTIVITY_HOTSPOT (used for BSS_STA ROC in Linux mld/roc.c)
+constexpr uint32_t p2pDisc = 1;
+constexpr uint32_t p2pTxRx = 2;
+constexpr uint32_t p2pNeg = 3;
+} // namespace roc_activity
+
+constexpr uint32_t auxRocMaxDelayTu = 195u; // MSEC_TO_TU(200) per Linux mld/roc.c:18
+
+namespace session_prot_conf {
+constexpr uint32_t assoc = 0; // SESSION_PROTECT_CONF_ASSOC
+} // namespace session_prot_conf
 
 namespace sta_type {
 constexpr uint32_t link = 0;
@@ -352,6 +379,71 @@ struct __attribute__((packed)) AuxStaCmd {
 };
 static_assert(sizeof(AuxStaCmd) == 16);
 
+// Verified against Linux fw/api/time-event.h (ROC_CMD_API_S_VER_6, ROC_NOTIF_API_S_VER_1).
+struct __attribute__((packed)) RocCmdV6 {
+    uint32_t action;
+    uint32_t activity;
+    uint32_t staId;
+    FwChannelInfo channelInfo;
+    uint8_t nodeAddr[6];
+    uint16_t reserved1;
+    uint32_t maxDelay;
+    uint32_t duration;
+    uint32_t interval;
+    uint8_t repetitions;
+    uint8_t reserved2[3];
+};
+static_assert(sizeof(RocCmdV6) == 44);
+
+struct __attribute__((packed)) RocNotif {
+    uint32_t success;
+    uint32_t started;
+    uint32_t activity;
+};
+static_assert(sizeof(RocNotif) == 12);
+
+// Verified against Linux fw/api/time-event.h (SESSION_PROTECTION_CMD v2, NOTIF v3).
+struct __attribute__((packed)) SessionProtCmd {
+    uint32_t idAndColor;
+    uint32_t action;
+    uint32_t confId;
+    uint32_t durationTu;
+    uint32_t repetitionCount;
+    uint32_t interval;
+};
+static_assert(sizeof(SessionProtCmd) == 24);
+
+struct __attribute__((packed)) SessionProtNotif {
+    uint32_t macLinkId;
+    uint32_t status;
+    uint32_t start;
+    uint32_t confId;
+};
+static_assert(sizeof(SessionProtNotif) == 16);
+
+// Verified against Linux fw/api/tx.h (TX_PATH_FLUSH_CMD_API_S_VER_2 / RSP_API_S_VER_1).
+struct __attribute__((packed)) TxPathFlushCmd {
+    uint32_t staId;
+    uint16_t tidMask;
+    uint16_t reserved;
+};
+static_assert(sizeof(TxPathFlushCmd) == 8);
+
+struct __attribute__((packed)) FlushQueueInfo {
+    uint16_t tid;
+    uint16_t queueNum;
+    uint16_t readBeforeFlush;
+    uint16_t readAfterFlush;
+};
+static_assert(sizeof(FlushQueueInfo) == 8);
+
+struct __attribute__((packed)) TxPathFlushRsp {
+    uint16_t staId;
+    uint16_t numFlushedQueues;
+    FlushQueueInfo queues[16];
+};
+static_assert(sizeof(TxPathFlushRsp) == 132);
+
 struct __attribute__((packed)) InitExtendedCfgCmd {
     uint32_t initFlags;
 };
@@ -464,10 +556,16 @@ class MldController {
     MacAddress localMac{};
     MacAddress apBssid{};
     ChannelSpec activeChannel{};
+    LinkPhy activePhy{};
     uint16_t assocId = 0;
     uint16_t beaconInterval = 100;
+    uint16_t lastSeq = 0;
     uint8_t dtimPeriod = 1;
     bool shortSlot = true;
+    bool secureAp = false;
+    bool staMfp = false;
+    bool linkTgn = false;
+    bool sessionProtActive = false;
     bool macInstalled = false;
     bool phyInstalled = false;
     bool linkInstalled = false;
@@ -478,9 +576,11 @@ class MldController {
 
     bool sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool heEnabled, uint16_t &seq);
     bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
-    bool sendLink(CtxtAction action, bool active, uint32_t modifyMask, const Wmm *wmm, uint16_t &seq);
-    bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, uint16_t &seq);
+    bool sendLink(CtxtAction action, bool active, uint32_t modifyMask, const Wmm *wmm,
+                  bool tgn, bool heEnabled, uint16_t &seq);
+    bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, bool mfp, uint16_t &seq);
     bool sendTlc(const LinkPhy &phy, uint16_t &seq);
+    bool sendSessionProt(CtxtAction action, uint32_t durationTu, uint16_t &seq);
 
 public:
     MldController(Pci &device, CommandRing &ring) : pci(device), cmd(ring) {}
@@ -493,15 +593,17 @@ public:
     bool removeStationMac(uint16_t &outSeq);
     // Rotate MAC 0 (only when disconnected, e.g. Private Wi-Fi Address change).
     bool changeStationMac(const MacAddress &next, uint16_t &removeSeq, uint16_t &addSeq);
-    // Prepare PHY 0 + LINK 0 + AP STA 0 for authentication/association on target channel.
+    // Prepare PHY 0 + LINK 0 + AP STA 0 + initial TLC + session protection for target channel.
     bool prepare(const Profile &ap, ChannelSpec target);
-    // Upgrade LINK 0 / PHY 0 / MAC 0 / STA 0 after association succeeds.
+    // Upgrade LINK 0 / PHY 0 / MAC 0 / STA 0 / TLC and cancel session protection after assoc.
     bool bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy);
     // Update active LINK 0 EDCA/WMM contention parameters after beacon WMM changes.
     bool updateContention(const Wmm &wmm);
     // Install pairwise (group=false, slot=0) or group (group=true, slot=0..3) CCMP-128 key.
     bool installKey(bool group, uint8_t slot, const uint8_t *key16);
-    // Disconnect from AP: tear down keys, STA 0, LINK 0, PHY 0, and clear assoc_id while keeping MAC 0 resident.
+    // Process firmware SESSION_PROTECTION_NOTIF (0x03/0xfb).
+    void onSessionProtNotif(const SessionProtNotif &notif);
+    // Disconnect from AP: cancel session protection, tear down keys, STA 0, LINK 0, PHY 0, keep MAC 0.
     bool clear();
     // Shutdown: disconnect if needed and remove MAC 0.
     bool closeStationMac();
@@ -509,6 +611,8 @@ public:
     bool hasMac() const { return macInstalled; }
     bool hasLink() const { return linkInstalled; }
     bool isAssociated() const { return associated; }
+    bool hasSessionProtection() const { return sessionProtActive; }
+    uint16_t lastCommandSeq() const { return lastSeq; }
     const MacAddress &stationMac() const { return localMac; }
     ChannelSpec channel() const { return activeChannel; }
 };

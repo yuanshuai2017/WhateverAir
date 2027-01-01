@@ -147,8 +147,12 @@ bool MldController::sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool 
             req.client.assocId = isAssoc ? aid : 0;
         }
     }
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
-                      reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
+    if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
 }
 
 bool MldController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
@@ -161,12 +165,16 @@ bool MldController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
         req.lmacId = 0u;
         req.secondaryCtrlChnlLoc = uint8_t(req.ci.ctrlPos ^ 0x4u);
     }
-    return cmd.submit(pci, mld_cmd::grpLegacy, mld_cmd::phyContext, mld_cmd::wireVersion,
-                      reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
+    if (!cmd.submit(pci, mld_cmd::grpLegacy, mld_cmd::phyContext, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
 }
 
 bool MldController::sendLink(CtxtAction action, bool active, uint32_t modifyMask,
-                             const Wmm *wmm, uint16_t &seq) {
+                             const Wmm *wmm, bool tgn, bool heEnabled, uint16_t &seq) {
     // Verified against Linux fw/api/mac-cfg.h:496,642-657, mld/mac80211.c:1311-1337, mld/link.c:59-545:
     // - ADD creates an inactive link with phy_id = FW_CTXT_ID_INVALID (0xffffffff) and modify_mask = 0.
     // - phy_id can ONLY be bound while link is inactive and stays inactive (MODIFY active=0).
@@ -190,16 +198,27 @@ bool MldController::sendLink(CtxtAction action, bool active, uint32_t modifyMask
         req.cckRates = (activeChannel.band == 2) ? 0x0fu : 0u;
         req.ofdmRates = 0xffu;
         req.shortSlot = shortSlot ? 1u : 0u;
-        req.qosFlags = (wmm && wmm->active) ? 0x01u : 0u;
+        req.qosFlags = ((wmm && wmm->active) ? qos_flags::updateEdca : 0u) |
+                       (tgn ? qos_flags::tgn : 0u);
         fillDefaultAcQos(req.ac, wmm);
         req.bi = beaconInterval ? beaconInterval : 100u;
         req.dtimInterval = req.bi * (dtimPeriod ? dtimPeriod : 1u);
+        if (heEnabled && (modifyMask & link_modify::heParams)) {
+            req.flags |= link_flags::bssColorDis;
+        }
     }
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
-                      reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
+    if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
 }
 
-bool MldController::sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, uint16_t &seq) {
+bool MldController::sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy,
+                            bool mfp, uint16_t &seq) {
+    // Verified against Linux mld/sta.c:480-555: mfp=1 while sta_state < AUTHORIZED (cleared after
+    // PTK installation on non-MFP links); ack_enabled is set only for HE stations.
     StaCfgCmd req{};
     req.staId = 0;
     req.linkMask = 1u << 0;
@@ -207,23 +226,48 @@ bool MldController::sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy
     __builtin_memcpy(req.peerLinkAddress, bssid.bytes, 6);
     req.stationType = sta_type::link;
     req.assocId = aid;
+    req.mfp = mfp ? 1u : 0u;
     req.mimo = (phy.active() && phy.streams >= 2) ? 1u : 0u;
-    req.ackEnabled = 1u;
+    req.ackEnabled = phy.he() ? 1u : 0u;
     req.txAmpduSpacing = 4u;  // 2 us minimum spacing
     req.txAmpduMaxSize = phy.he() ? 7u : (phy.vht() ? 6u : 3u);
     if (phy.he()) {
         // Per Linux mld/sta.c:289: initialize PPE thresholds to IWL_HE_PKT_EXT_NONE (7).
         __builtin_memset(&req.pktExt, 7, sizeof(req.pktExt));
     }
-    return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::wireVersion,
-                      reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
+    if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
 }
 
 bool MldController::sendTlc(const LinkPhy &phy, uint16_t &seq) {
     TlcConfigCmdV6 req{};
     if (!buildTlcConfig(1u << 0, 0u, activeChannel, phy, 3839u, req)) return false;
-    return cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::tlcConfig, mld_cmd::wireVersion,
-                      reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
+    if (!cmd.submit(pci, mld_cmd::grpDataPath, mld_cmd::tlcConfig, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
+}
+
+bool MldController::sendSessionProt(CtxtAction action, uint32_t durationTu, uint16_t &seq) {
+    // Verified against Linux mld/session-protect.c:55-60,188-199: link 0 fw_id = 0,
+    // conf_id = SESSION_PROTECT_CONF_ASSOC (0); keeps unassociated BSS_STA on medium for Auth/Assoc.
+    SessionProtCmd req{};
+    req.idAndColor = 0u;
+    req.action = uint32_t(action);
+    req.confId = session_prot_conf::assoc;
+    req.durationTu = (action == CtxtAction::Add) ? durationTu : 0u;
+    if (!cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::sessionProtection, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
+        return false;
+    }
+    lastSeq = seq;
+    return true;
 }
 
 bool MldController::openStationMac(const MacAddress &mac, uint16_t &outSeq) {
@@ -266,10 +310,13 @@ bool MldController::prepare(const Profile &ap, ChannelSpec target) {
     if (!bssid.valid()) return false;
 
     activeChannel = target;
+    activePhy = LinkPhy::legacy(target);
     apBssid = bssid;
     beaconInterval = ap.interval ? ap.interval : 100u;
     dtimPeriod = ap.dtim ? ap.dtim : 1u;
     shortSlot = (ap.capability & 0x400u) != 0;
+    secureAp = (ap.protection != Protection::Open);
+    linkTgn = false;
 
     uint16_t seq = 0;
     if (!sendPhy(CtxtAction::Add, target, seq)) return false;
@@ -277,13 +324,19 @@ bool MldController::prepare(const Profile &ap, ChannelSpec target) {
 
     // Step 1: ADD inactive link (phy_id = 0xffffffff); Step 2: bind PHY 0 while inactive;
     // Step 3: activate link (mld/mac80211.c:1311-1337).
-    if (!sendLink(CtxtAction::Add, false, 0u, nullptr, seq)) return false;
+    if (!sendLink(CtxtAction::Add, false, 0u, nullptr, false, false, seq)) return false;
     linkInstalled = true;
-    if (!sendLink(CtxtAction::Modify, false, link_modify::ratesInfo, nullptr, seq)) return false;
-    if (!sendLink(CtxtAction::Modify, true, link_modify::active, nullptr, seq)) return false;
+    if (!sendLink(CtxtAction::Modify, false, link_modify::ratesInfo, nullptr, false, false, seq)) return false;
+    if (!sendLink(CtxtAction::Modify, true, link_modify::active, nullptr, false, false, seq)) return false;
 
-    if (!sendSta(apBssid, 0, LinkPhy::legacy(target), seq)) return false;
+    // Add STA 0 with mfp=1 (pre-authorized), initialize pre-assoc TLC v6 (mld/mac80211.c:1848),
+    // and request session protection so firmware brings unassociated BSS_STA on medium!
+    if (!sendSta(apBssid, 0, activePhy, true, seq)) return false;
     staInstalled = true;
+    staMfp = true;
+    if (!sendTlc(activePhy, seq)) return false;
+    if (!sendSessionProt(CtxtAction::Add, 2000u, seq)) return false;
+    sessionProtActive = true;
     return true;
 }
 
@@ -301,15 +354,26 @@ bool MldController::bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy) {
         activeChannel = op;
     }
     if (!sendMac(CtxtAction::Modify, true, aid, phy.he(), seq)) return false;
-    if (!sendLink(CtxtAction::Modify, true,
-                  link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming,
-                  &wmm, seq)) {
+    const uint32_t linkMask = link_modify::ratesInfo | link_modify::qosParams |
+                              link_modify::beaconTiming |
+                              (phy.he() ? link_modify::heParams : 0u);
+    if (!sendLink(CtxtAction::Modify, true, linkMask, &wmm, phy.active(), phy.he(), seq)) {
         return false;
     }
-    if (!sendSta(apBssid, aid, phy, seq)) return false;
+    // Open AP is authorized immediately at assoc; WPA2-Personal stays mfp=1 until PTK installs.
+    const bool needMfp = secureAp;
+    if (!sendSta(apBssid, aid, phy, needMfp, seq)) return false;
     if (!sendTlc(phy, seq)) return false;
+    // Cancel session protection AFTER setting MAC isAssoc=1 to preserve presence on medium (mld/mac80211.c:1734).
+    if (sessionProtActive) {
+        if (!sendSessionProt(CtxtAction::Remove, 0u, seq)) return false;
+        sessionProtActive = false;
+    }
 
     assocId = aid;
+    activePhy = phy;
+    linkTgn = phy.active();
+    staMfp = needMfp;
     associated = true;
     return true;
 }
@@ -317,7 +381,8 @@ bool MldController::bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy) {
 bool MldController::updateContention(const Wmm &wmm) {
     if (!macInstalled || !linkInstalled || !associated) return false;
     uint16_t seq = 0;
-    return sendLink(CtxtAction::Modify, true, link_modify::qosParams, &wmm, seq);
+    return sendLink(CtxtAction::Modify, true, link_modify::qosParams, &wmm,
+                    linkTgn, activePhy.he(), seq);
 }
 
 bool MldController::installKey(bool group, uint8_t slot, const uint8_t *key16) {
@@ -337,15 +402,35 @@ bool MldController::installKey(bool group, uint8_t slot, const uint8_t *key16) {
                                reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
     erase(&req, sizeof(req));
     if (!ok) return false;
-    if (group) gtkMask |= uint8_t(1u << slot);
-    else ptkInstalled = true;
+    lastSeq = seq;
+    if (group) {
+        gtkMask |= uint8_t(1u << slot);
+    } else {
+        ptkInstalled = true;
+        // Clear pre-authorized sta.mfp once PTK installs on non-MFP WPA2 link (mld/sta.c:481).
+        if (staMfp) {
+            if (!sendSta(apBssid, assocId, activePhy, false, seq)) return false;
+            staMfp = false;
+        }
+    }
     return true;
+}
+
+void MldController::onSessionProtNotif(const SessionProtNotif &notif) {
+    if (notif.macLinkId == 0u && notif.confId == session_prot_conf::assoc &&
+        (!notif.status || !notif.start)) {
+        sessionProtActive = false;
+    }
 }
 
 bool MldController::clear() {
     if (!macInstalled) return true;
     uint16_t seq = 0;
 
+    if (sessionProtActive) {
+        if (!sendSessionProt(CtxtAction::Remove, 0u, seq)) return false;
+        sessionProtActive = false;
+    }
     if (ptkInstalled) {
         SecKeyCmd req{};
         req.action = uint32_t(CtxtAction::Remove);
@@ -356,6 +441,7 @@ bool MldController::clear() {
                         reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
             return false;
         }
+        lastSeq = seq;
         ptkInstalled = false;
     }
     for (uint8_t slot = 0; slot < 4u; ++slot) {
@@ -369,6 +455,7 @@ bool MldController::clear() {
                         reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq)) {
             return false;
         }
+        lastSeq = seq;
         gtkMask &= uint8_t(~(1u << slot));
     }
 
@@ -378,11 +465,12 @@ bool MldController::clear() {
                         reinterpret_cast<const uint8_t *>(&rm), sizeof(rm), seq)) {
             return false;
         }
+        lastSeq = seq;
         staInstalled = false;
     }
     if (linkInstalled) {
-        if (!sendLink(CtxtAction::Modify, false, link_modify::active, nullptr, seq) ||
-            !sendLink(CtxtAction::Remove, false, 0u, nullptr, seq)) {
+        if (!sendLink(CtxtAction::Modify, false, link_modify::active, nullptr, false, false, seq) ||
+            !sendLink(CtxtAction::Remove, false, 0u, nullptr, false, false, seq)) {
             return false;
         }
         linkInstalled = false;
@@ -398,7 +486,11 @@ bool MldController::clear() {
     associated = false;
     assocId = 0;
     activeChannel = {};
+    activePhy = {};
     apBssid = {};
+    secureAp = false;
+    staMfp = false;
+    linkTgn = false;
     return true;
 }
 
