@@ -224,7 +224,7 @@ public:
     static constexpr uint32_t capacity = 256;
     static constexpr uint32_t bcTblEntries = 4096;
     static constexpr uint32_t bcTblBytes = bcTblEntries * sizeof(uint16_t);
-    static constexpr uint32_t maxFrameBytes = 4096 - sizeof(CmdHeader) - sizeof(TxCmdV12);
+    static constexpr uint32_t maxFrameBytes = 4096 - firstTbAlign - sizeof(CmdHeader) - sizeof(TxCmdV12);
 
 private:
     struct Slot {

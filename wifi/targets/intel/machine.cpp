@@ -36,10 +36,14 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     aliveIrqSeen = false;
     initCompleteSeen = false;
     fwConfigSent = false;
-    macOpenPending = false;
-    macOpenSeq = 0;
+    bootPhase = BootPhase::Idle;
+    bootCmdSeq = 0;
     lastCsrInt = 0;
     lastGpCntrl = 0;
+    lastRxCmd = 0;
+    lastCmdStatus = 0;
+    lastFhInt = 0;
+    lastFuncScratch = 0;
     syncCmdWaiting = false;
     syncCmdDone = false;
 
@@ -93,6 +97,7 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
         return false;
     }
 
+    bootPhase = BootPhase::WaitAliveIrq;
     __builtin_memcpy(card.address, boot.info().macAddress, 6);
     session.initialAddress(boot.info().macAddress);
     return true;
@@ -166,57 +171,99 @@ bool Machine::freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid) {
     return ok;
 }
 
-bool Machine::sendRuntimeFwConfig() {
+bool Machine::awaitingBootRsp() const {
+    switch (bootPhase) {
+        case BootPhase::WaitInitExtRsp:
+        case BootPhase::WaitPhyCfgRsp:
+        case BootPhase::WaitMccRsp:
+        case BootPhase::WaitTxAntRsp:
+        case BootPhase::WaitSocCfgRsp:
+        case BootPhase::WaitRfhCfgRsp:
+        case BootPhase::WaitScanCfgRsp:
+        case BootPhase::WaitPowerRsp:
+        case BootPhase::WaitMacOpenRsp:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool Machine::submitBootStep(BootPhase nextPhase) {
     const uint32_t validTxAnt = ((phyConfig >> 16) & 0xfu) ? ((phyConfig >> 16) & 0xfu) : 3u;
     const uint32_t validRxAnt = ((phyConfig >> 20) & 0xfu) ? ((phyConfig >> 20) & 0xfu) : 3u;
     uint16_t seq = 0;
+    bool ok = false;
 
-    // Verified against Linux mld/fw.c:443-564:
-    bz::MccUpdateCmd mcc{};
-    mcc.mcc = uint16_t((uint16_t('Z') << 8) | uint16_t('Z')); // 0x5a5a
-    mcc.sourceId = 0x10u; // MCC_SOURCE_GET_CURRENT
-    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
-                        sizeof(mcc), seq)) {
-        return false;
+    // Verified against Linux mld/fw.c:295-318,443-565: submit each init/config command
+    // strictly sequentially after the previous command's response is acknowledged.
+    switch (nextPhase) {
+        case BootPhase::WaitInitExtRsp: {
+            bz::InitExtendedCfgCmd extCfg{1u << 2}; // BIT(IWL_INIT_PHY) per fw/api/alive.h:120
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::initExtendedCfg,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&extCfg),
+                                sizeof(extCfg), seq);
+            break;
+        }
+        case BootPhase::WaitPhyCfgRsp: {
+            bz::PhyCfgCmdV3 phyCfg{phyConfig, calibFlowTrigger, calibEventTrigger, {0, 0, 0, 0}};
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::phyConfig,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&phyCfg),
+                                sizeof(phyCfg), seq);
+            break;
+        }
+        case BootPhase::WaitMccRsp: {
+            bz::MccUpdateCmd mcc{};
+            mcc.mcc = uint16_t((uint16_t('Z') << 8) | uint16_t('Z')); // 0x5a5a
+            mcc.sourceId = 0x10u; // MCC_SOURCE_GET_CURRENT
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
+                                sizeof(mcc), seq);
+            break;
+        }
+        case BootPhase::WaitTxAntRsp: {
+            bz::TxAntCfgCmd ant{validTxAnt};
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::txAntConfig,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&ant),
+                                sizeof(ant), seq);
+            break;
+        }
+        case BootPhase::WaitSocCfgRsp: {
+            bz::SocConfigCmd soc{1u, 0u};
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::socConfig,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&soc),
+                                sizeof(soc), seq);
+            break;
+        }
+        case BootPhase::WaitRfhCfgRsp: {
+            bz::RfhQueueConfigCmd rfh{0, 0, 0, 0};
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpDataPath, bz::mld_cmd::rfhQueueConfig,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&rfh),
+                                sizeof(rfh), seq);
+            break;
+        }
+        case BootPhase::WaitScanCfgRsp: {
+            bz::ScanConfigV5 scanCfg{0, 0, 0, 0, validTxAnt, validRxAnt};
+            ok = cmdRing.submit(pci, bz::scan_cmd::grpLong, bz::scan_cmd::scanCfg,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&scanCfg),
+                                sizeof(scanCfg), seq);
+            break;
+        }
+        case BootPhase::WaitPowerRsp: {
+            bz::DevicePowerCmd power{0u, 0u}; // CAM mode, legacy group 0x00 (NOT grpLong 0x01)
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::powerTable,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&power),
+                                sizeof(power), seq);
+            break;
+        }
+        case BootPhase::WaitMacOpenRsp:
+            ok = mld.openStationMac(session.stationAddress(), seq);
+            break;
+        default:
+            return false;
     }
-
-    bz::TxAntCfgCmd ant{validTxAnt};
-    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::txAntConfig,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&ant),
-                        sizeof(ant), seq)) {
-        return false;
-    }
-
-    bz::SocConfigCmd soc{1u, 0u};
-    if (!cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::socConfig,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&soc),
-                        sizeof(soc), seq)) {
-        return false;
-    }
-
-    bz::RfhQueueConfigCmd rfh{0, 0, 0, 0};
-    if (!cmdRing.submit(pci, bz::mld_cmd::grpDataPath, bz::mld_cmd::rfhQueueConfig,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&rfh),
-                        sizeof(rfh), seq)) {
-        return false;
-    }
-
-    bz::ScanConfigV5 scanCfg{0, 0, 0, 0, validTxAnt, validRxAnt};
-    if (!cmdRing.submit(pci, bz::scan_cmd::grpLong, bz::scan_cmd::scanCfg,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&scanCfg),
-                        sizeof(scanCfg), seq)) {
-        return false;
-    }
-
-    bz::DevicePowerCmd power{0u, 0u}; // CAM mode, legacy group 0x00 (NOT grpLong 0x01)
-    if (!cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::powerTable,
-                        bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&power),
-                        sizeof(power), seq)) {
-        return false;
-    }
-
-    fwConfigSent = true;
+    if (!ok) return false;
+    bootCmdSeq = seq;
+    bootPhase = nextPhase;
     return true;
 }
 
@@ -247,7 +294,7 @@ bool Machine::subscribe(Signal signal) {
     if (useMsix) {
         ok = bz::writeUmacPrph(pci, bz::csr::uregChick, bz::csr::uregChickMsixEnable) &&
              pci.write32(bz::csr::msixRxIvarAdReg, 0x00000080u);
-        for (uint32_t off = 0; ok && off < 32u; off += 4u) {
+        for (uint32_t off = 0; ok && off < 48u; off += 4u) {
             ok = pci.write32(bz::csr::msixIvarAdReg + off, bz::csr::msixNonAutoClearWord);
         }
         ok = ok &&
@@ -269,6 +316,9 @@ bool Machine::subscribe(Signal signal) {
 
 void Machine::handleRx(const bz::RxMessage &msg) {
     if (faulted) return;
+    if (!ready) {
+        lastRxCmd = (uint32_t(msg.groupId) << 24) | (uint32_t(msg.cmd) << 16) | msg.sequence;
+    }
 
     if (syncCmdWaiting && !msg.notification && msg.sequence == syncCmdSeq) {
         const uint32_t copyLen =
@@ -285,6 +335,15 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             faulted = true;
             return;
         }
+        // Verified against Linux pcie/trans-gen2.c:404: enable full interrupt masks once ALIVE succeeds.
+        const bool irqEnableOk = useMsix
+            ? (pci.write32(bz::csr::msixFhIntMaskAd, ~bz::csr::msixFhInitMask) &&
+               pci.write32(bz::csr::msixHwIntMaskAd, ~bz::csr::msixHwInitMask))
+            : pci.write32(bz::csr::intMask, bz::csr::intInitMask);
+        if (!irqEnableOk) {
+            faulted = true;
+            return;
+        }
         PnvmChunks selected = pnvmChunks;
         if (!selected.chunk0 && selected.resolve) {
             const uint16_t macType = bz::csr::hwRevType(boot.info().hwRev);
@@ -297,7 +356,9 @@ void Machine::handleRx(const bz::RxMessage &msg) {
         if (!pnvm.stageAndKick(pci, boot, selected.chunk0, selected.len0,
                                selected.chunk1, selected.len1, fragmentedPnvm)) {
             faulted = true;
+            return;
         }
+        bootPhase = BootPhase::WaitPnvm;
         return;
     }
 
@@ -307,19 +368,7 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             faulted = true;
             return;
         }
-        // Verified against Linux mld/fw.c:261-345: send INIT_EXTENDED_CFG + PHY_CONFIGURATION_CMD
-        // and wait for INIT_COMPLETE_NOTIF (0x00/0x04) before runtime config and MAC_CONFIG_CMD.
-        uint16_t seq = 0;
-        bz::InitExtendedCfgCmd extCfg{1u << 2}; // BIT(IWL_INIT_PHY) per fw/api/alive.h:120
-        bz::PhyCfgCmdV3 phyCfg{phyConfig, calibFlowTrigger, calibEventTrigger, {0, 0, 0, 0}};
-        if (!cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::initExtendedCfg,
-                            bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&extCfg),
-                            sizeof(extCfg), seq) ||
-            !cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::phyConfig,
-                            bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&phyCfg),
-                            sizeof(phyCfg), seq)) {
-            faulted = true;
-        }
+        if (!submitBootStep(BootPhase::WaitInitExtRsp)) faulted = true;
         return;
     }
 
@@ -327,27 +376,59 @@ void Machine::handleRx(const bz::RxMessage &msg) {
         msg.cmd == bz::mld_cmd::initCompleteNotif) {
         if (initCompleteSeen) return;
         initCompleteSeen = true;
-        if (!sendRuntimeFwConfig() || !mld.openStationMac(session.stationAddress(), macOpenSeq)) {
+        if (bootPhase == BootPhase::WaitInitComplete && !submitBootStep(BootPhase::WaitMccRsp)) {
             faulted = true;
-            return;
         }
-        macOpenPending = true;
         return;
     }
 
-    if (!msg.notification && macOpenPending && msg.sequence == macOpenSeq) {
+    if (!msg.notification && awaitingBootRsp() && msg.sequence == bootCmdSeq) {
         cmdRing.acknowledge(msg.sequence);
-        macOpenPending = false;
+        lastCmdStatus = 0;
         if (msg.payload && msg.payloadLen >= sizeof(uint32_t)) {
-            uint32_t status = 0;
-            __builtin_memcpy(&status, msg.payload, sizeof(status));
-            if (status != 0) {
-                faulted = true;
-                return;
-            }
+            __builtin_memcpy(&lastCmdStatus, msg.payload, sizeof(lastCmdStatus));
         }
-        ready = true;
-        return;
+        switch (bootPhase) {
+            case BootPhase::WaitInitExtRsp:
+                if (!submitBootStep(BootPhase::WaitPhyCfgRsp)) faulted = true;
+                return;
+            case BootPhase::WaitPhyCfgRsp:
+                if (initCompleteSeen) {
+                    if (!submitBootStep(BootPhase::WaitMccRsp)) faulted = true;
+                } else {
+                    bootPhase = BootPhase::WaitInitComplete;
+                }
+                return;
+            case BootPhase::WaitMccRsp:
+                if (!submitBootStep(BootPhase::WaitTxAntRsp)) faulted = true;
+                return;
+            case BootPhase::WaitTxAntRsp:
+                if (!submitBootStep(BootPhase::WaitSocCfgRsp)) faulted = true;
+                return;
+            case BootPhase::WaitSocCfgRsp:
+                if (!submitBootStep(BootPhase::WaitRfhCfgRsp)) faulted = true;
+                return;
+            case BootPhase::WaitRfhCfgRsp:
+                if (!submitBootStep(BootPhase::WaitScanCfgRsp)) faulted = true;
+                return;
+            case BootPhase::WaitScanCfgRsp:
+                if (!submitBootStep(BootPhase::WaitPowerRsp)) faulted = true;
+                return;
+            case BootPhase::WaitPowerRsp:
+                fwConfigSent = true;
+                if (!submitBootStep(BootPhase::WaitMacOpenRsp)) faulted = true;
+                return;
+            case BootPhase::WaitMacOpenRsp:
+                if (lastCmdStatus != 0) {
+                    faulted = true;
+                    return;
+                }
+                bootPhase = BootPhase::Ready;
+                ready = true;
+                return;
+            default:
+                return;
+        }
     }
 
     if (msg.groupId == bz::cmdGroupLegacy && msg.cmd == bz::data_cmd::txCmd) {
@@ -509,7 +590,10 @@ bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) 
 bool Machine::poll(uint64_t now) {
     polledUs = now;
     if (faulted) return false;
-    if (!ready) pci.read32(bz::csr::gpCntrl, lastGpCntrl);
+    if (!ready) {
+        pci.read32(bz::csr::gpCntrl, lastGpCntrl);
+        pci.read32(bz::csr::funcScratch, lastFuncScratch);
+    }
 
     // Verified against Linux pcie/rx.c:1199-1209: wait for hardware ALIVE IRQ BIT(0)
     // before restocking the RX ring for the first time.
@@ -529,6 +613,7 @@ bool Machine::poll(uint64_t now) {
         }
         aliveIrqSeen = true;
         rxRestocked = true;
+        bootPhase = BootPhase::WaitAliveNtfy;
     } else {
         if (irqActive && io) irqObserved = io->interrupts();
         if (useMsix) {
@@ -538,6 +623,7 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
+            if (!ready && fh) lastFhInt = fh;
             if (!ready && hw) lastCsrInt = hw;
             if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
             if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
@@ -549,6 +635,12 @@ bool Machine::poll(uint64_t now) {
             }
             if (!ready && bits) lastCsrInt = bits;
             if (bits) pci.write32(bz::csr::intStatus, bits);
+            if (bits & (bz::csr::intBitFhRx | bz::csr::intBitSwRx)) {
+                // Verified against Linux pcie/rx.c:2165-2168: clear FH RX interrupt status bits.
+                uint32_t fh = 0;
+                if (pci.read32(bz::csr::fhIntStatus, fh) && !ready && fh) lastFhInt = fh;
+                pci.write32(bz::csr::fhIntStatus, bz::csr::fhIntRxMask);
+            }
         }
     }
 
@@ -896,7 +988,8 @@ bool Machine::shutdown(Cause reason) {
     aliveIrqSeen = false;
     initCompleteSeen = false;
     fwConfigSent = false;
-    macOpenPending = false;
+    bootPhase = BootPhase::Idle;
+    bootCmdSeq = 0;
     syncCmdWaiting = false;
     scanHome = {};
     return stopping && irqStopped && awdlClosed && closed && stopped && dmaDrained &&

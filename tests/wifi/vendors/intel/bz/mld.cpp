@@ -46,7 +46,11 @@ public:
         return n;
     }
     const uint8_t *lookup(uint64_t io, uint32_t minSize) const {
-        for (const auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        for (const auto &s : slots) {
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
+        }
         return nullptr;
     }
 };
@@ -93,14 +97,20 @@ public:
                 assert(tfdBytes != nullptr);
                 TfhTfd tfd{};
                 memcpy(&tfd, tfdBytes + lastWrite * sizeof(TfhTfd), sizeof(tfd));
-                assert(tfd.numTbs == 1 && tfd.tbs[0].len >= sizeof(CmdHeaderWide));
-                const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
-                assert(buf != nullptr);
+                assert(tfd.numTbs >= 1 && tfd.numTbs <= 2);
+                assert(tfd.tbs[0].len >= sizeof(CmdHeaderWide) && tfd.tbs[0].len <= 20u);
+                std::vector<uint8_t> combined;
+                for (uint16_t tb = 0; tb < tfd.numTbs; ++tb) {
+                    const uint8_t *seg = dma.lookup(tfd.tbs[tb].addr, tfd.tbs[tb].len);
+                    assert(seg != nullptr);
+                    combined.insert(combined.end(), seg, seg + tfd.tbs[tb].len);
+                }
+                if (combined.size() > 20u) assert(tfd.numTbs == 2 && tfd.tbs[0].len == 20u);
                 CmdHeaderWide wh{};
-                memcpy(&wh, buf, sizeof(wh));
-                assert(sizeof(wh) + wh.length == tfd.tbs[0].len);
+                memcpy(&wh, combined.data(), sizeof(wh));
+                assert(sizeof(wh) + wh.length == combined.size());
                 RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
-                rec.body.assign(buf + sizeof(wh), buf + sizeof(wh) + wh.length);
+                rec.body.assign(combined.begin() + sizeof(wh), combined.end());
                 cmds.push_back(rec);
                 lastWrite = (lastWrite + 1u) % CommandRing::capacity;
             }

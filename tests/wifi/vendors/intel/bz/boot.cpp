@@ -84,6 +84,8 @@ public:
     bool denyActivate = false;
     bool swResetSeen = false;
     bool preKickSwResetSeen = false;
+    bool busMasterDisableReqSeen = false;
+    bool busMasterDisableBeforeSwReset = false;
     bool kickSeen = false;
     bool scratchBeforeRomStart = false;
     bool romStartSeen = false;
@@ -183,9 +185,15 @@ public:
                 ((csr::uregChick + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
             if (lastPrphWaddr == chickAddr) lastUregChick = value;
         } else if (offset == csr::gpCntrl) {
+            if (value & csr::gpBusMasterDisableReq) {
+                busMasterDisableReqSeen = true;
+                value |= csr::gpBusMasterDisableStatus;
+            }
             if (value & csr::gpSwReset) {
                 swResetSeen = true;
-                value &= ~(csr::gpSwReset | csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit | csr::gpRomStart);
+                if (busMasterDisableReqSeen) busMasterDisableBeforeSwReset = true;
+                value &= ~(csr::gpSwReset | csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit | csr::gpRomStart |
+                           csr::gpBusMasterDisableReq | csr::gpBusMasterDisableStatus);
             } else {
                 if ((value & csr::gpRomStart) != 0) {
                     assert(kickSeen && "gpRomStart must be asserted after autoFuncBootEna");
@@ -336,11 +344,15 @@ void testHappyBootAndAlive() {
     assert(dma.liveCount() == 4);
     assert(boot.prphScratchDma() == ci.prphScratchBaseAddr);
 
-    // Full teardown must issue BZ SW reset, free all DMA (including paging), unmap BAR0, and close PCI.
+    // Full teardown must disable bus master DMA before BZ SW reset, free all DMA, unmap BAR0, and close PCI.
     assert(boot.stop());
     assert(pci.swResetSeen);
+    assert(pci.busMasterDisableBeforeSwReset);
     assert(dma.liveCount() == 0);
     assert(pci.closedAndUnmapped());
+
+    // Verify BZ MSI-X HW interrupt mask (BIT(5) SW_ERR_BZ, BIT(8) PERIODIC, BIT(26) SCD; NOT BIT(25)).
+    assert(csr::msixHwInitMask == 0x6c0001efu);
 
     // Verify MSI-X boot mode and strap MAC read BEFORE CSR_GIO_REG (0x03c) is mutated!
     {
@@ -354,6 +366,7 @@ void testHappyBootAndAlive() {
         assert(pciMsix.msixFhMaskAtKick == ~csr::msixFhInitMask);
         assert(pciMsix.reg(csr::msixRxIvarAdReg) == 0x80u);
         assert(pciMsix.reg(csr::msixIvarAdReg) == csr::msixNonAutoClearWord);
+        assert(pciMsix.reg(csr::msixIvarAdReg + 44u) == csr::msixNonAutoClearWord);
         assert(bootMsix.info().macValid);
         const uint8_t strapMac[6] = {0x02, 0xbe, 0x20, 0x00, 0x33, 0x44};
         assert(memcmp(bootMsix.info().macAddress, strapMac, 6) == 0);

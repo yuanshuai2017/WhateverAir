@@ -197,9 +197,10 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
     cmd.driverTimestamp = gp2Timestamp;
 
     uint8_t *buf = buffers[slot].cpu;
-    __builtin_memcpy(buf, &hdr, sizeof(hdr));
-    __builtin_memcpy(buf + sizeof(hdr), &cmd, sizeof(cmd));
-    uint8_t *dst = buf + sizeof(hdr) + sizeof(cmd);
+    uint8_t *staging = buf + firstTbAlign;
+    __builtin_memcpy(staging, &hdr, sizeof(hdr));
+    __builtin_memcpy(staging + sizeof(hdr), &cmd, sizeof(cmd));
+    uint8_t *dst = staging + sizeof(hdr) + sizeof(cmd);
     __builtin_memcpy(dst, frame, hdrLen);
     if (pad) {
         dst[hdrLen] = 0;
@@ -209,15 +210,21 @@ Offer TxQueue::submit(Pci &pci, Ticket ticket, const uint8_t *frame, uint16_t fr
         __builtin_memcpy(dst + hdrLen + pad, frame + hdrLen, frameLen - hdrLen);
     }
 
+    // Verified against Linux pcie/internal.h:264-273 & pcie/tx-gen2.c:403-435:
+    // TB0 holds the first 20 B (IWL_FIRST_TB_SIZE) in its own 64-byte aligned buffer for FH
+    // writeback; remaining bytes go into TB1.
     const uint32_t totalLen = uint32_t(sizeof(hdr) + sizeof(cmd)) + frameLen + pad;
+    __builtin_memcpy(buf, staging, firstTbSize);
     TfhTfd tfd{};
-    tfd.numTbs = 1;
-    tfd.tbs[0].len = uint16_t(totalLen);
+    tfd.numTbs = 2;
+    tfd.tbs[0].len = firstTbSize;
     tfd.tbs[0].addr = buffers[slot].io;
+    tfd.tbs[1].len = uint16_t(totalLen - firstTbSize);
+    tfd.tbs[1].addr = buffers[slot].io + firstTbAlign + firstTbSize;
     __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
 
-    // Verified against Linux pcie/tx-gen2.c (iwl_pcie_gen2_update_byte_tbl):
-    // For AX210+/BZ with num_tbs == 1 (12 bytes <= 64 B -> num_fetch_chunks == 0):
+    // Verified against Linux pcie/tx-gen2.c:572-593 (iwl_pcie_gen2_update_byte_tbl):
+    // For AX210+/BZ with num_tbs == 2 (2 + 2*10 = 22 bytes <= 64 B -> num_fetch_chunks == 0):
     // bc_ent = le16(cmd_len & 0x3fff).
     const uint16_t bcEntry = uint16_t(frameLen & 0x3fffu);
     __builtin_memcpy(bcTbl.cpu + slot * sizeof(uint16_t), &bcEntry, sizeof(bcEntry));

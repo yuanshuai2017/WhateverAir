@@ -46,6 +46,12 @@ bool Boot::setBits(uint32_t reg, uint32_t mask) {
     return pci.write32(reg, val | mask);
 }
 
+bool Boot::clearBits(uint32_t reg, uint32_t mask) {
+    uint32_t val = 0;
+    if (!pci.read32(reg, val)) return false;
+    return pci.write32(reg, val & ~mask);
+}
+
 bool Boot::pollBits(uint32_t reg, uint32_t mask, unsigned tries) {
     for (unsigned i = 0; i < tries; ++i) {
         uint32_t val = 0;
@@ -209,7 +215,7 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings, bool us
     if (useMsix) {
         bool ok = writeUmacPrphBoot(pci, csr::uregChick, csr::uregChickMsixEnable) &&
                   pci.write32(csr::msixRxIvarAdReg, 0x00000080u);
-        for (uint32_t off = 0; ok && off < 32u; off += 4u) {
+        for (uint32_t off = 0; ok && off < 48u; off += 4u) {
             ok = pci.write32(csr::msixIvarAdReg + off, csr::msixNonAutoClearWord);
         }
         ok = ok &&
@@ -327,8 +333,14 @@ bool Boot::stop() {
             ok = pci.write32(csr::msixHwIntMaskAd, 0xffffffffu) && ok;
         }
         ok = pci.write32(csr::intMask, 0) && ok;
+        // Verified against Linux pcie/trans-gen2.c:80-93 & pcie/trans.c:419-426:
+        // quiesce bus-master DMA before asserting BZ SW reset, then release MAC init/access bits.
+        ok = setBits(csr::gpCntrl, csr::gpBusMasterDisableReq) && ok;
+        pollBits(csr::gpCntrl, csr::gpBusMasterDisableStatus, 2);
+        pci.sleepMs(10);
         ok = setBits(csr::gpCntrl, csr::gpSwReset) && ok;
         pci.sleepMs(10);
+        ok = clearBits(csr::gpCntrl, csr::gpMacInit | csr::gpBzMacAccessReq) && ok;
     }
     freeAllDma();
     if (mapped) {

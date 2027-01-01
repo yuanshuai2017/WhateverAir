@@ -50,12 +50,15 @@ constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
 
 // Interrupt masks verified against Linux iwl-csr.h (CSR_INI_SET_MASK & msix_{fh,hw}_int_causes).
 constexpr uint32_t intBitAlive = 1u << 0;
+constexpr uint32_t intBitSwRx = 1u << 3;
 constexpr uint32_t intBitFhRx = 1u << 31;
 constexpr uint32_t intFwLoadMask = intBitAlive | intBitFhRx;
 constexpr uint32_t intInitMask = 0xba0000cfu;
+constexpr uint32_t fhIntRxMask = 0x40030000u;
 constexpr uint32_t msixHwAliveBit = 1u << 0;
+constexpr uint32_t msixHwSwErrBzBit = 1u << 5;
 constexpr uint32_t msixFhInitMask = 0x002b0001u;
-constexpr uint32_t msixHwInitMask = 0x6a0000efu;
+constexpr uint32_t msixHwInitMask = 0x6c0001efu;
 constexpr uint32_t msixNonAutoClearWord = 0x80808080u;
 constexpr uint32_t hostIntTimeoutDef = 0x40u;
 constexpr uint32_t funcScratchInit = 0x01010101u;

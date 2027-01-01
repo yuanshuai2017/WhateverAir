@@ -56,7 +56,7 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
 
     where = "boot";
     const bool kicked = m.start(images, pnvm, 64, owners, directOwners);
-    const bool ready = kicked && m.waitBootReady(2000);
+    const bool ready = kicked && m.waitBootReady(4000);
     if (ready) {
         if (first) __builtin_memcpy(radio.address, m.bootState().info().macAddress, 6);
         if (__builtin_memcmp(radio.address, m.bootState().info().macAddress, 6)) {
@@ -83,15 +83,21 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
         } else if (!m.pnvmState().isReady()) {
             where = "pnvm";
             detail = m.pnvmState().status() ? "pnvm-status" : "pnvm-timeout";
+        } else if (m.bootStage() == BootPhase::WaitInitExtRsp) {
+            where = "init-ext-cfg";
+            detail = m.isFaulted() ? "failed" : "timeout";
+        } else if (m.bootStage() == BootPhase::WaitPhyCfgRsp) {
+            where = "phy-cfg";
+            detail = m.isFaulted() ? "failed" : "timeout";
         } else if (!m.initCompleteObserved()) {
             where = "init-complete";
-            detail = "timeout";
+            detail = m.isFaulted() ? "failed" : "timeout";
         } else if (!m.fwConfigSentObserved()) {
             where = "fw-config";
-            detail = "failed";
+            detail = m.isFaulted() ? "failed" : "timeout";
         } else {
             where = "mld";
-            detail = "mac-open-failed";
+            detail = m.isFaulted() ? "mac-open-failed" : "mac-open-timeout";
         }
     }
     stop(radio, Cause::Hardware);
@@ -159,6 +165,12 @@ void Board::snapshot(const Machine &m) {
 #endif
     s.csrInt = m.lastCsrIntValue();
     s.gpCntrl = m.lastGpCntrlValue();
+    s.useMsix = m.isMsix() ? 1u : 0u;
+    s.bootPhase = uint32_t(m.bootStage());
+    s.lastRxCmd = m.lastRxCmdValue();
+    s.lastCmdStatus = m.lastCmdStatusValue();
+    s.fhInt = m.lastFhIntValue();
+    s.funcScratch = m.lastFuncScratchValue();
 }
 
 } // namespace wa::intel::be200

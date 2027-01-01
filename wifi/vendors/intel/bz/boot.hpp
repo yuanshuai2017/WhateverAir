@@ -105,6 +105,7 @@ class Boot {
     unsigned pagingAllocated = 0;
 
     bool setBits(uint32_t reg, uint32_t mask);
+    bool clearBits(uint32_t reg, uint32_t mask);
     bool pollBits(uint32_t reg, uint32_t mask, unsigned tries);
     bool write64(uint32_t reg, uint64_t value);
     bool prepareCardHw();

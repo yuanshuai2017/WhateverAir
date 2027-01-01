@@ -58,7 +58,9 @@ public:
 
     uint8_t *lookupMut(uint64_t io, uint32_t minSize) {
         for (auto &s : slots) {
-            if (s.live && s.io == io && s.size >= minSize) return s.buf;
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
         }
         return nullptr;
     }
@@ -334,6 +336,33 @@ void testFullPhase1Pipeline() {
     assert(legacyHdr.sequence == legacySeq && legacyHdr.length == sizeof(legacyBody));
     assert(memcmp(legacyBuf + sizeof(legacyHdr), legacyBody, sizeof(legacyBody)) == 0);
     assert(cmdRing.acknowledge(legacySeq));
+
+    // 4b. HCMD > IWL_FIRST_TB_SIZE (20 B, e.g. 28 B PHY_CONFIGURATION_CMD -> 36 B total) MUST split
+    //     into TB0 (20 B, 64-byte aligned) + TB1 (16 B, separate cacheline) per Linux pcie/tx-gen2.c:1280-1299!
+    uint8_t bigBody[28]{};
+    for (unsigned i = 0; i < sizeof(bigBody); ++i) bigBody[i] = uint8_t(0x20 + i);
+    uint16_t bigSeq = 0;
+    assert(cmdRing.submit(pci, cmdGroupLegacy, 0x6a, 0, bigBody, sizeof(bigBody), bigSeq));
+    const auto *tfdRing3 = dma.lookupMut(ci.mtrBaseAddr, 3 * sizeof(TfhTfd));
+    assert(tfdRing3 != nullptr);
+    TfhTfd tfd2{};
+    memcpy(&tfd2, tfdRing3 + 2 * sizeof(TfhTfd), sizeof(tfd2));
+    assert(tfd2.numTbs == 2);
+    assert(tfd2.tbs[0].len == 20u);
+    assert(tfd2.tbs[1].len == sizeof(CmdHeaderWide) + sizeof(bigBody) - 20u);
+    assert(tfd2.tbs[1].addr >= tfd2.tbs[0].addr + 64u);
+    const uint8_t *tb0 = dma.lookupMut(tfd2.tbs[0].addr, tfd2.tbs[0].len);
+    const uint8_t *tb1 = dma.lookupMut(tfd2.tbs[1].addr, tfd2.tbs[1].len);
+    assert(tb0 != nullptr && tb1 != nullptr);
+    std::vector<uint8_t> reassembled;
+    reassembled.insert(reassembled.end(), tb0, tb0 + tfd2.tbs[0].len);
+    reassembled.insert(reassembled.end(), tb1, tb1 + tfd2.tbs[1].len);
+    CmdHeaderWide bigHdr{};
+    memcpy(&bigHdr, reassembled.data(), sizeof(bigHdr));
+    assert(bigHdr.groupId == cmdGroupLegacy && bigHdr.cmd == 0x6a && bigHdr.version == 0);
+    assert(bigHdr.sequence == bigSeq && bigHdr.length == sizeof(bigBody));
+    assert(memcmp(reassembled.data() + sizeof(bigHdr), bigBody, sizeof(bigBody)) == 0);
+    assert(cmdRing.acknowledge(bigSeq));
 
     // 5. parseRxPacket must reject FH_RSCSR_FRAME_INVALID (0x55550000).
     uint8_t invalidPkt[16]{};

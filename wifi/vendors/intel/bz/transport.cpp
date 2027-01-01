@@ -157,23 +157,34 @@ bool CommandRing::submit(Pci &pci, uint8_t groupId, uint8_t cmd, uint8_t version
     const uint32_t slot = writePtr;
     const uint16_t seq = uint16_t(((queueId & 0x1fu) << 8) | (slot & 0xffu));
 
-    // Verified against Linux pcie/tx-gen2.c:1165,1223-1231:
-    // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide (even when groupId == 0).
+    // Verified against Linux pcie/internal.h:264-273 & pcie/tx-gen2.c:1165,1223-1299:
+    // Gen2/Gen3/BZ HCMD queue ALWAYS transmits 8-byte CmdHeaderWide, and FH hardware requires
+    // TB0 <= IWL_FIRST_TB_SIZE (20 B) in a separate 64-byte aligned buffer (FH writes back to TB0);
+    // any bytes beyond 20 B are placed in TB1.
     uint8_t *buf = payloads[slot].cpu;
+    uint8_t *staging = buf + firstTbAlign;
     CmdHeaderWide wh{};
     wh.cmd = cmd;
     wh.groupId = groupId;
     wh.sequence = seq;
     wh.length = payloadLen;
     wh.version = version;
-    __builtin_memcpy(buf, &wh, sizeof(wh));
-    if (payloadLen > 0) __builtin_memcpy(buf + sizeof(wh), payload, payloadLen);
+    __builtin_memcpy(staging, &wh, sizeof(wh));
+    if (payloadLen > 0) __builtin_memcpy(staging + sizeof(wh), payload, payloadLen);
     const uint32_t totalLen = uint32_t(sizeof(wh)) + payloadLen;
+    const uint16_t tb0Len = totalLen <= firstTbSize ? uint16_t(totalLen) : firstTbSize;
+    __builtin_memcpy(buf, staging, tb0Len);
 
     TfhTfd tfd{};
-    tfd.numTbs = 1;
-    tfd.tbs[0].len = uint16_t(totalLen);
+    tfd.tbs[0].len = tb0Len;
     tfd.tbs[0].addr = payloads[slot].io;
+    if (totalLen > firstTbSize) {
+        tfd.numTbs = 2;
+        tfd.tbs[1].len = uint16_t(totalLen - firstTbSize);
+        tfd.tbs[1].addr = payloads[slot].io + firstTbAlign + firstTbSize;
+    } else {
+        tfd.numTbs = 1;
+    }
     __builtin_memcpy(tfdRing.cpu + slot * sizeof(TfhTfd), &tfd, sizeof(tfd));
 
     const uint32_t nextWrite = (slot + 1u) % capacity;

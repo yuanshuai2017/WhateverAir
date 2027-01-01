@@ -8,6 +8,8 @@ namespace wa::intel::bz {
 
 // Wire structures verified against Linux drivers/net/wireless/intel/iwlwifi/{iwl-fh.h,iwl-trans.h,pcie/internal.h,fw/api/{cmdhdr.h,commands.h,nvm-reg.h}}.
 constexpr unsigned tfhNumTbs = 25;
+constexpr uint16_t firstTbSize = 20;   // IWL_FIRST_TB_SIZE (pcie/internal.h:264)
+constexpr uint32_t firstTbAlign = 64;  // IWL_FIRST_TB_SIZE_ALIGN (pcie/internal.h:265)
 constexpr uint8_t cmdGroupLegacy = 0x00;
 constexpr uint8_t cmdGroupRegNvm = 0x0c;
 constexpr uint8_t cmdAliveNtfy = 0x01;
@@ -120,7 +122,7 @@ public:
 class CommandRing {
 public:
     static constexpr uint32_t capacity = 128;
-    static constexpr uint32_t maxPayloadBytes = 4096 - sizeof(CmdHeaderWide);
+    static constexpr uint32_t maxPayloadBytes = 4096 - firstTbAlign - sizeof(CmdHeaderWide);
 
 private:
     DmaAllocator &dma;

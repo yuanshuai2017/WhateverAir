@@ -55,7 +55,11 @@ public:
         return n;
     }
     uint8_t *lookupMut(uint64_t io, uint32_t minSize) {
-        for (auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        for (auto &s : slots) {
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
+        }
         return nullptr;
     }
 };
@@ -133,6 +137,17 @@ public:
     }
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
+
+    static std::vector<uint8_t> readTfd(SimDma &d, const TfhTfd &tfd) {
+        assert(tfd.numTbs >= 1 && tfd.numTbs <= 2 && tfd.tbs[0].len <= 20u);
+        std::vector<uint8_t> out;
+        for (uint16_t tb = 0; tb < tfd.numTbs; ++tb) {
+            const uint8_t *seg = d.lookupMut(tfd.tbs[tb].addr, tfd.tbs[tb].len);
+            assert(seg != nullptr);
+            out.insert(out.end(), seg, seg + tfd.tbs[tb].len);
+        }
+        return out;
+    }
 
     bool open() override { if (isOpen) return false; isOpen = true; return true; }
     bool close() override { if (!isOpen) return false; isOpen = false; return true; }
@@ -277,7 +292,8 @@ public:
         while (cmdReadPtr != nextWrite) {
             TfhTfd tfd{};
             memcpy(&tfd, tfds + cmdReadPtr * sizeof(TfhTfd), sizeof(tfd));
-            const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+            const auto tfdBytes = readTfd(dma, tfd);
+            const uint8_t *buf = tfdBytes.data();
             CmdHeaderWide wh{};
             memcpy(&wh, buf, sizeof(wh));
             // BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE on grpLong (0x01/0x77)!
@@ -415,7 +431,8 @@ public:
         while (q.readPtr != nextWrite) {
             TfhTfd tfd{};
             memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
-            const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+            const auto tfdBytes = readTfd(dma, tfd);
+            const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
             TxCmdV12 tc{};
             memcpy(&hdr, buf, sizeof(hdr));
@@ -474,7 +491,8 @@ public:
         while (q.readPtr != nextWrite) {
             TfhTfd tfd{};
             memcpy(&tfd, tfds + q.readPtr * sizeof(TfhTfd), sizeof(tfd));
-            const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+            const auto tfdBytes = readTfd(dma, tfd);
+            const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
             TxCmdV12 tc{};
             memcpy(&hdr, buf, sizeof(hdr));
@@ -593,7 +611,7 @@ void bootMachine(Machine &machine, SimBe200AwdlAir &pci, uint64_t &now) {
     pci.injectRx(cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
                  reinterpret_cast<const uint8_t *>(&alive), sizeof(alive));
 
-    for (int i = 0; i < 8 && !machine.isReady(); ++i) {
+    for (int i = 0; i < 32 && !machine.isReady(); ++i) {
         now += 1000;
         assert(machine.session.update(now));
     }

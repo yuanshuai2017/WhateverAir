@@ -35,6 +35,24 @@ struct PnvmChunks {
                     PnvmChunks &out) = nullptr;
 };
 
+enum class BootPhase : uint8_t {
+    Idle = 0,
+    WaitAliveIrq,
+    WaitAliveNtfy,
+    WaitPnvm,
+    WaitInitExtRsp,
+    WaitPhyCfgRsp,
+    WaitInitComplete,
+    WaitMccRsp,
+    WaitTxAntRsp,
+    WaitSocCfgRsp,
+    WaitRfhCfgRsp,
+    WaitScanCfgRsp,
+    WaitPowerRsp,
+    WaitMacOpenRsp,
+    Ready,
+};
+
 // Connects Intel BE200 c110 hardware components to WhateverAir's shared Coordinator/Client state machines.
 class Machine final : private RadioBackend
 #ifdef WA_AWDL
@@ -80,13 +98,17 @@ class Machine final : private RadioBackend
     uint32_t calibEventTrigger = 0x382252afu;
     uint32_t lastCsrInt = 0;
     uint32_t lastGpCntrl = 0;
-    uint16_t macOpenSeq = 0;
+    uint32_t lastRxCmd = 0;
+    uint32_t lastCmdStatus = 0;
+    uint32_t lastFhInt = 0;
+    uint32_t lastFuncScratch = 0;
+    BootPhase bootPhase = BootPhase::Idle;
+    uint16_t bootCmdSeq = 0;
     bool fragmentedPnvm = true;
     bool rxRestocked = false;
     bool aliveIrqSeen = false;
     bool initCompleteSeen = false;
     bool fwConfigSent = false;
-    bool macOpenPending = false;
     bool ready = false;
     bool faulted = false;
     bool syncCmdWaiting = false;
@@ -103,7 +125,8 @@ class Machine final : private RadioBackend
                      unsigned timeoutMs = 200);
     bool allocFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
     bool freeFwTxQueue(bz::TxQueue &q, uint32_t staMask, uint8_t tid);
-    bool sendRuntimeFwConfig();
+    bool awaitingBootRsp() const;
+    bool submitBootStep(BootPhase nextPhase);
 #ifdef WA_AWDL
     bool leaveAwdlChannel();
     bool installAuxSta(const MacAddress &local);
@@ -211,12 +234,18 @@ public:
 
     bool isReady() const { return ready && !faulted; }
     bool isFaulted() const { return faulted; }
+    bool isMsix() const { return useMsix; }
     bool isIrqActive() const { return irqActive; }
+    BootPhase bootStage() const { return bootPhase; }
     bool aliveIrqObserved() const { return aliveIrqSeen; }
     bool initCompleteObserved() const { return initCompleteSeen; }
     bool fwConfigSentObserved() const { return fwConfigSent; }
     uint32_t lastCsrIntValue() const { return lastCsrInt; }
     uint32_t lastGpCntrlValue() const { return lastGpCntrl; }
+    uint32_t lastRxCmdValue() const { return lastRxCmd; }
+    uint32_t lastCmdStatusValue() const { return lastCmdStatus; }
+    uint32_t lastFhIntValue() const { return lastFhInt; }
+    uint32_t lastFuncScratchValue() const { return lastFuncScratch; }
     uint32_t irqEdges() const { return io ? (io->interrupts() - irqBase) : 0u; }
     uint64_t txQueueDma() const { return txQueue.dmaAddr(); }
     uint32_t totalTxPending() const {

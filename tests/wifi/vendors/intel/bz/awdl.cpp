@@ -49,7 +49,11 @@ public:
         return n;
     }
     const uint8_t *lookup(uint64_t io, uint32_t minSize) const {
-        for (const auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        for (const auto &s : slots) {
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
+        }
         return nullptr;
     }
 };
@@ -99,14 +103,20 @@ public:
                 assert(tfds != nullptr);
                 TfhTfd tfd{};
                 memcpy(&tfd, tfds + lastWrite * sizeof(TfhTfd), sizeof(tfd));
-                const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
+                assert(tfd.numTbs >= 1 && tfd.numTbs <= 2 && tfd.tbs[0].len <= 20u);
+                std::vector<uint8_t> combined;
+                for (uint16_t tb = 0; tb < tfd.numTbs; ++tb) {
+                    const uint8_t *seg = dma.lookup(tfd.tbs[tb].addr, tfd.tbs[tb].len);
+                    assert(seg != nullptr);
+                    combined.insert(combined.end(), seg, seg + tfd.tbs[tb].len);
+                }
                 CmdHeaderWide wh{};
-                memcpy(&wh, buf, sizeof(wh));
+                memcpy(&wh, combined.data(), sizeof(wh));
                 // Enforce BE200 FW red lines: NEVER issue AUX ROC (0x03/0x0e) or POWER_TABLE (0x01/0x77)!
                 assert(!(wh.groupId == mld_cmd::grpMacConf && wh.cmd == 0x0e));
                 assert(!(wh.groupId == mld_cmd::grpLong && wh.cmd == 0x77));
                 RecordedCmd rec{wh.groupId, wh.cmd, wh.version, wh.sequence, {}};
-                rec.body.assign(buf + sizeof(wh), buf + sizeof(wh) + wh.length);
+                rec.body.assign(combined.begin() + sizeof(wh), combined.begin() + sizeof(wh) + wh.length);
                 cmds.push_back(rec);
                 lastWrite = (lastWrite + 1u) % CommandRing::capacity;
             }

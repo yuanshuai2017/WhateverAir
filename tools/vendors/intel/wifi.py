@@ -40,7 +40,8 @@ UCODE_FILE = "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c110.ucode"
 PNVM_FILE = "intel/iwlwifi/iwlwifi-gl-c0-fm-c0.pnvm"
 BE200_FIELDS = (
     "version error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
-    "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive csrInt gpCntrl generation"
+    "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive csrInt gpCntrl "
+    "useMsix bootPhase lastRxCmd lastCmdStatus fhInt funcScratch generation"
 ).split()
 
 
@@ -48,8 +49,9 @@ def radio_fields():
     return (
         "WABE200",
         BE200_FIELDS,
-        "error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted rxReadIdx csrInt gpCntrl",
-        2,
+        "error hwRev hwRfId useMsix bootPhase aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
+        "cmdPending rxReadIdx lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch",
+        3,
     )
 
 

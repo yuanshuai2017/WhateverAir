@@ -47,7 +47,11 @@ public:
         return n;
     }
     const uint8_t *lookup(uint64_t io, uint32_t minSize) const {
-        for (const auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        for (const auto &s : slots) {
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
+        }
         return nullptr;
     }
 };
@@ -101,17 +105,27 @@ public:
                 assert(tfdRing != nullptr);
                 TfhTfd tfd{};
                 memcpy(&tfd, tfdRing + lastPtr[qid] * sizeof(TfhTfd), sizeof(tfd));
-                assert(tfd.numTbs == 1 && tfd.tbs[0].len >= 4);
-                const uint8_t *buf = dma.lookup(tfd.tbs[0].addr, tfd.tbs[0].len);
-                assert(buf != nullptr);
+                assert(tfd.numTbs >= 1 && tfd.numTbs <= 2);
+                assert(tfd.tbs[0].len >= 4 && tfd.tbs[0].len <= 20u);
+                std::vector<uint8_t> combined;
+                for (uint16_t tb = 0; tb < tfd.numTbs; ++tb) {
+                    const uint8_t *seg = dma.lookup(tfd.tbs[tb].addr, tfd.tbs[tb].len);
+                    assert(seg != nullptr);
+                    combined.insert(combined.end(), seg, seg + tfd.tbs[tb].len);
+                }
+                if (combined.size() > 20u) {
+                    assert(tfd.numTbs == 2 && tfd.tbs[0].len == 20u &&
+                           tfd.tbs[1].addr >= tfd.tbs[0].addr + 64u);
+                } else {
+                    assert(tfd.numTbs == 1);
+                }
                 uint16_t bc = 0;
                 if (bcTbls[qid]) {
                     const auto *bcMem = dma.lookup(bcTbls[qid], TxQueue::bcTblBytes);
                     assert(bcMem != nullptr);
                     memcpy(&bc, bcMem + lastPtr[qid] * sizeof(uint16_t), sizeof(bc));
                 }
-                CapturedQueueWrite rec{qid, lastPtr[qid], bc, {}};
-                rec.bytes.assign(buf, buf + tfd.tbs[0].len);
+                CapturedQueueWrite rec{qid, lastPtr[qid], bc, std::move(combined)};
                 writes.push_back(rec);
                 lastPtr[qid] = (lastPtr[qid] + 1u) % caps[qid];
             }

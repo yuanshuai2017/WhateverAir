@@ -53,7 +53,11 @@ public:
         return n;
     }
     uint8_t *lookupMut(uint64_t io, uint32_t minSize) {
-        for (auto &s : slots) if (s.live && s.io == io && s.size >= minSize) return s.buf;
+        for (auto &s : slots) {
+            if (s.live && io >= s.io && io - s.io <= s.size && minSize <= s.size - (io - s.io)) {
+                return s.buf + (io - s.io);
+            }
+        }
         return nullptr;
     }
 };
@@ -110,6 +114,8 @@ public:
     bool romStartSeen = false;
     bool pnvmKicked = false;
     bool swResetSeen = false;
+    bool fhIntCleared = false;
+    const Machine *observer = nullptr;
     unsigned rxDoorbells = 0;
     bool initExtSeen = false;
     bool phyCfgSeen = false;
@@ -140,6 +146,20 @@ public:
     }
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
+    uint32_t reg(uint32_t offset) const { return regs[offset / 4]; }
+
+    static std::vector<uint8_t> readTfd(SimDma &d, const TfhTfd &tfd) {
+        assert(tfd.numTbs >= 1 && tfd.numTbs <= 2 && tfd.tbs[0].len <= 20u);
+        std::vector<uint8_t> out;
+        for (uint16_t tb = 0; tb < tfd.numTbs; ++tb) {
+            const uint8_t *seg = d.lookupMut(tfd.tbs[tb].addr, tfd.tbs[tb].len);
+            assert(seg != nullptr);
+            out.insert(out.end(), seg, seg + tfd.tbs[tb].len);
+        }
+        if (out.size() > 20u) assert(tfd.numTbs == 2 && tfd.tbs[0].len == 20u);
+        else assert(tfd.numTbs == 1);
+        return out;
+    }
 
     bool open() override { if (isOpen) return false; isOpen = true; return true; }
     bool close() override { if (!isOpen) return false; isOpen = false; return true; }
@@ -204,6 +224,8 @@ public:
         hwUsedIdx = (hwUsedIdx + 1u) % rxRingSize;
         const uint16_t closed = uint16_t(hwUsedIdx);
         memcpy(dma.lookupMut(ci.crHeadIdxArrBaseAddr, sizeof(closed)), &closed, sizeof(closed));
+        regs[csr::intStatus / 4] |= csr::intBitFhRx;
+        regs[csr::fhIntStatus / 4] |= 0x40030000u;
     }
 
     void injectAirFrame(uint8_t channel, const uint8_t *dot11, uint16_t len, uint32_t gp2 = 50000u,
@@ -313,6 +335,10 @@ public:
         } else if (offset == csr::intStatus) {
             regs[offset / 4] &= ~value;
             return true;
+        } else if (offset == csr::fhIntStatus) {
+            if (value == 0x40030000u) fhIntCleared = true;
+            regs[offset / 4] &= ~value;
+            return true;
         } else if (offset == csr::gpCntrl) {
             if (value & csr::gpSwReset) {
                 swResetSeen = true;
@@ -365,10 +391,17 @@ public:
         while (cmdReadPtr != nextWrite) {
             TfhTfd tfd{};
             memcpy(&tfd, tfds + cmdReadPtr * sizeof(TfhTfd), sizeof(tfd));
-            const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+            const auto tfdBytes = readTfd(dma, tfd);
+            const uint8_t *buf = tfdBytes.data();
             CmdHeaderWide wh{};
             memcpy(&wh, buf, sizeof(wh));
             assert(wh.version == mld_cmd::wireVersion);
+            // Verified against Linux mld/fw.c:295-318,491-565: boot/init HCMDs MUST be strictly
+            // sequential (previous command already acknowledged before submitting the next)!
+            if (observer && !observer->isReady()) {
+                assert(observer->cmdState().pending() == 0 &&
+                       "Boot HCMDs must not pipeline before previous command response is acknowledged");
+            }
 
             if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::scdQueueConfig) {
                 assert(wh.length == sizeof(ScdQueueCfgCmd));
@@ -512,7 +545,8 @@ public:
         while (q->readPtr != nextWrite) {
             TfhTfd tfd{};
             memcpy(&tfd, tfds + q->readPtr * sizeof(TfhTfd), sizeof(tfd));
-            const uint8_t *buf = dma.lookupMut(tfd.tbs[0].addr, tfd.tbs[0].len);
+            const auto tfdBytes = readTfd(dma, tfd);
+            const uint8_t *buf = tfdBytes.data();
             CmdHeader hdr{};
             TxCmdV12 tc{};
             memcpy(&hdr, buf, sizeof(hdr));
@@ -527,7 +561,7 @@ public:
             const uint32_t mhBytes = ((tc.offloadAssist >> 8) & 0x1fu) * 2u;
             const uint32_t padBytes = (tc.offloadAssist & (1u << 13)) ? 2u : 0u;
             assert(mhBytes >= 10 && mhBytes <= tc.len);
-            assert(tfd.tbs[0].len == sizeof(hdr) + sizeof(tc) + tc.len + padBytes);
+            assert(tfdBytes.size() == sizeof(hdr) + sizeof(tc) + tc.len + padBytes);
 
             const uint8_t *rawFrame = buf + sizeof(hdr) + sizeof(tc);
             std::vector<uint8_t> dot11;
@@ -689,6 +723,7 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
     BootImages imgs{iml, sizeof(iml), lmac, 1, umac, 1, nullptr, 0};
     PnvmChunks pnvm{p0, sizeof(p0), p1, sizeof(p1)};
 
+    pci.observer = &machine;
     assert(machine.start(imgs, pnvm, 64));
     assert(pci.kickSeen && pci.romStartSeen && !machine.isReady());
     // RX ring MUST NOT be restocked before hardware raises ALIVE IRQ (pcie/rx.c:1199-1209)!
@@ -711,11 +746,13 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
     pci.injectRx(cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
                  reinterpret_cast<const uint8_t *>(&alive), sizeof(alive));
 
-    for (int i = 0; i < 8 && !machine.isReady(); ++i) {
+    for (int i = 0; i < 32 && !machine.isReady(); ++i) {
         now += 1000;
         assert(machine.session.update(now));
     }
     assert(pci.pnvmKicked && pci.initExtSeen && pci.phyCfgSeen && machine.initCompleteObserved());
+    assert(pci.reg(csr::intMask) == csr::intInitMask && "Post-ALIVE must re-enable full CSR_INT_MASK");
+    assert(pci.fhIntCleared && "MSI RX handler must clear CSR_FH_INT_STATUS");
     assert(pci.mccUpdateSeen && pci.txAntSeen && pci.socCfgSeen && pci.rfhQueueSeen &&
            pci.scanCfgSeen && pci.powerTableSeen && machine.isReady());
     assert(machine.mldState().hasMac() && pci.macAddCount == 1 && pci.macRemoveCount == 0);
