@@ -186,7 +186,7 @@ def candidate(directory):
     return json.loads((directory / "report.json").read_text())["wifi"]
 
 
-def snapshot(data, fields):
+def snapshot(data, fields, version=None):
     if fields == MTK_DIRECT and isinstance(data, bytes) and len(data) == 4*len(MTK_DIRECT_V1):
         fields = MTK_DIRECT_V1
     if fields == DISCOVERY and isinstance(data, bytes):
@@ -215,11 +215,12 @@ def snapshot(data, fields):
             if len(data) == 4*len(layout):
                 fields = layout
                 break
-    version = (8 if fields == DISCOVERY else 7 if fields == DISCOVERY_V7 else
-               6 if fields == DISCOVERY_V6 else 5 if fields in (SESSION_HE, DISCOVERY_V5)
-               else 4 if fields in (FRONT, SESSION_VHT, WCL, DISCOVERY_V4)
-               else 3 if fields in (FRONT_V3, SESSION_HT, WCL_V3, DISCOVERY_V3)
-               else 2 if fields in (FRONT_V2, TRAFFIC_PULL, SESSION, MTK_EVENTS, WCL_V2, DISCOVERY_V2, MTK_DIRECT, SCAN) else 1)
+    if version is None:
+        version = (8 if fields == DISCOVERY else 7 if fields == DISCOVERY_V7 else
+                   6 if fields == DISCOVERY_V6 else 5 if fields in (SESSION_HE, DISCOVERY_V5)
+                   else 4 if fields in (FRONT, SESSION_VHT, WCL, DISCOVERY_V4)
+                   else 3 if fields in (FRONT_V3, SESSION_HT, WCL_V3, DISCOVERY_V3)
+                   else 2 if fields in (FRONT_V2, TRAFFIC_PULL, SESSION, MTK_EVENTS, WCL_V2, DISCOVERY_V2, MTK_DIRECT, SCAN) else 1)
     require(isinstance(data, bytes) and len(data) == 4*len(fields), "Driver diagnostic field length mismatch")
     values = dict(zip(fields, struct.unpack(f"<{len(fields)}I", data)))
     require(len(values) == len(fields) and values["version"] == version, "Driver diagnostic layout changed")

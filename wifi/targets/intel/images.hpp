@@ -22,6 +22,7 @@ struct WaBzUcodeTable {
     uint32_t imlLen;
     const uint8_t *embeddedPnvm;
     uint32_t embeddedPnvmLen;
+    uint32_t fragmentedPnvm;
     uint32_t lmacCount;
     uint32_t umacCount;
     uint32_t pagingCount;

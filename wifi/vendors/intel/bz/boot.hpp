@@ -44,6 +44,7 @@ struct BootImages {
     uint32_t calibEventTrigger = 0x382252afu;
     const uint8_t *embeddedPnvm = nullptr;
     uint32_t embeddedPnvmLen = 0;
+    bool fragmentedPnvm = true;
 };
 
 struct RingAddrs {

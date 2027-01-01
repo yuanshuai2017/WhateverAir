@@ -148,8 +148,10 @@ fn main() {
     verify_sections(img.umac_sections());
     verify_sections(img.paging_sections());
 
-    // Verify IWL_UCODE_TLV_API_NEW_VERSION (bit 20) and IWL_UCODE_TLV_CAPA_UMAC_SCAN (bit 2).
+    // Verify IWL_UCODE_TLV_API_NEW_VERSION (bit 20), IWL_UCODE_TLV_CAPA_UMAC_SCAN (bit 2),
+    // and IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG (bit 32, required by BE200 c110).
     assert!(img.has_api(20));
+    assert!(img.has_capa(32));
 
     // Verify external PNVM SKU lookup for BE200.
     let ext_pnvm = PnvmImage::parse(&pnvm, [0x0005_1120, 0, 0], BE200_HW).expect("parse ext pnvm");
@@ -193,6 +195,7 @@ fn main() {
     assert_eq!(meta.calib_event_trigger, 0x3822_52af);
     assert_eq!(meta.iml, img.iml());
     assert_eq!(meta.embedded_pnvm, img.embedded_pnvm().unwrap());
+    assert!(meta.fragmented_pnvm);
     assert_eq!(sink.0, img.lmac_sections().len());
     assert_eq!(sink.1, img.umac_sections().len());
     assert_eq!(sink.2, img.paging_sections().len());

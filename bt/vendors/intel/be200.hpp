@@ -306,16 +306,29 @@ struct IntelBe200 {
         return true;
     }
 
+    // Verified on live Gale Peak2 (8087:0036) & Linux btusb_intr_complete -> btintel_recv_event:
+    // while 0xFC09 0x0E Command Complete returns over Bulk IN, the asynchronous 0xFF/0x06
+    // Secure Send Result vendor event arrives on Interrupt IN (unless already seen inline).
     bool waitSecureSendResult(bool sawDone, bool doneOk) {
-        if (sawDone) return doneOk;
+        r.stage = "verify";
+        if (sawDone) {
+            if (!doneOk) r.stage = "verify-err";
+            return doneOk;
+        }
         const uint64_t until = usb.ms() + 5000;
         uint8_t ev[257];
         for (;;) {
-            if (!usb.live() || usb.ms() >= until) return false;
+            if (!usb.live() || usb.ms() >= until || !usb.submit()) return false;
             unsigned n = 0;
-            if (!usb.bulkRead(ev, n, until)) return false;
+            if (!usb.wait(ev, n, until)) {
+                usb.cancel();
+                return false;
+            }
             if (n < 2 || n != ev[1] + 2u) return false;
-            if (ev[0] == 0xff && n >= 7 && ev[2] == 0x06) return ev[3] == 0;
+            if (ev[0] == 0xff && n >= 7 && ev[2] == 0x06) {
+                if (ev[3] != 0) r.stage = "verify-err";
+                return ev[3] == 0;
+            }
         }
     }
 

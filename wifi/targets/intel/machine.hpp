@@ -81,6 +81,7 @@ class Machine final : private RadioBackend
     uint32_t lastCsrInt = 0;
     uint32_t lastGpCntrl = 0;
     uint16_t macOpenSeq = 0;
+    bool fragmentedPnvm = true;
     bool rxRestocked = false;
     bool aliveIrqSeen = false;
     bool initCompleteSeen = false;

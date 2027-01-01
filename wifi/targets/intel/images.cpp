@@ -40,6 +40,7 @@ bool loadEmbeddedUcode(ParsedUcodeStorage &storage, bz::BootImages &out) {
     if (storage.raw.calibEventTrigger) out.calibEventTrigger = storage.raw.calibEventTrigger;
     out.embeddedPnvm = storage.raw.embeddedPnvm;
     out.embeddedPnvmLen = storage.raw.embeddedPnvmLen;
+    out.fragmentedPnvm = storage.raw.fragmentedPnvm != 0;
     return true;
 }
 

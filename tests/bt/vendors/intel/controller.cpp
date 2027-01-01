@@ -222,7 +222,9 @@ public:
         }
         pushCmdComplete(bulkEvents, op, 0x00);
         if (finished && !resultBeforeComplete) {
-            bulkEvents.push_back({0xff, 0x05, 0x06, res, 0x09, 0xfc, res});
+            // Verified on live Gale Peak2 (8087:0036) & Linux btusb_intr_complete:
+            // asynchronous 0xFF/0x06 Secure Send Result arrives on Interrupt IN!
+            intrEvents.push_back({0xff, 0x05, 0x06, res, 0x09, 0xfc, res});
         }
         return true;
     }

@@ -36,20 +36,44 @@ bool parseRxPacket(const uint8_t *buf, uint32_t maxBytes, RxMessage &out) {
 }
 
 bool PnvmLoader::stageAndKick(Pci &pci, Boot &boot, const uint8_t *chunk0, uint32_t len0,
-                              const uint8_t *chunk1, uint32_t len1) {
+                              const uint8_t *chunk1, uint32_t len1, bool fragmented) {
     if (kicked || !boot.info().alive || !boot.prphScratchCpu() ||
         !chunk0 || !len0 || !chunk1 || !len1 || len1 > UINT32_MAX - len0) {
         return false;
     }
     const uint32_t total = len0 + len1;
-    block = dma.allocate(total, 4096);
-    if (!block) return false;
+    uint64_t baseAddr = 0;
 
-    __builtin_memcpy(block.cpu, chunk0, len0);
-    __builtin_memcpy(block.cpu + len0, chunk1, len1);
+    if (fragmented) {
+        // Verified against Linux pcie/ctxt-info-v2.c:474-527,634-646:
+        // When IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG (bit 32) is set, pnvm_base_addr points
+        // to a 64-entry DMA address array (PrphScratchMemDescAddrArray), each entry pointing
+        // to a separate DMA block for one PNVM chunk, while pnvm_size holds total payload bytes.
+        descBlock = dma.allocate(sizeof(PrphScratchMemDescAddrArray), 4096);
+        chunkBlocks[0] = dma.allocate(len0, 4096);
+        chunkBlocks[1] = dma.allocate(len1, 4096);
+        if (!descBlock || !chunkBlocks[0] || !chunkBlocks[1]) {
+            reset();
+            return false;
+        }
+        __builtin_memcpy(chunkBlocks[0].cpu, chunk0, len0);
+        __builtin_memcpy(chunkBlocks[1].cpu, chunk1, len1);
+
+        PrphScratchMemDescAddrArray arr{};
+        arr.memDescs[0] = chunkBlocks[0].io;
+        arr.memDescs[1] = chunkBlocks[1].io;
+        __builtin_memcpy(descBlock.cpu, &arr, sizeof(arr));
+        baseAddr = descBlock.io;
+    } else {
+        chunkBlocks[0] = dma.allocate(total, 4096);
+        if (!chunkBlocks[0]) return false;
+        __builtin_memcpy(chunkBlocks[0].cpu, chunk0, len0);
+        __builtin_memcpy(chunkBlocks[0].cpu + len0, chunk1, len1);
+        baseAddr = chunkBlocks[0].io;
+    }
 
     PrphScratchPnvmCfg cfg{};
-    cfg.pnvmBaseAddr = block.io;
+    cfg.pnvmBaseAddr = baseAddr;
     cfg.pnvmSize = total;
     constexpr size_t pnvmCfgOffset =
         offsetof(PrphScratch, ctrlCfg) + offsetof(PrphScratchCtrlCfg, pnvmCfg);
@@ -58,10 +82,11 @@ bool PnvmLoader::stageAndKick(Pci &pci, Boot &boot, const uint8_t *chunk0, uint3
     if (!writeUmacPrph(pci, csr::uregDoorbellToIsr6, csr::doorbellPnvmBit)) {
         PrphScratchPnvmCfg zero{};
         __builtin_memcpy(boot.prphScratchCpu() + pnvmCfgOffset, &zero, sizeof(zero));
-        dma.free(block);
+        reset();
         return false;
     }
 
+    totalSize = total;
     kicked = true;
     ready = false;
     lastStatus = 0;
@@ -83,7 +108,10 @@ bool PnvmLoader::completeNotification(const RxMessage &msg) {
 }
 
 void PnvmLoader::reset() {
-    dma.free(block);
+    dma.free(chunkBlocks[1]);
+    dma.free(chunkBlocks[0]);
+    dma.free(descBlock);
+    totalSize = 0;
     kicked = false;
     ready = false;
     lastStatus = 0;

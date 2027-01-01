@@ -88,10 +88,13 @@ struct RxMessage {
 bool writeUmacPrph(Pci &pci, uint32_t offset, uint32_t value);
 bool readUmacPrph(Pci &pci, uint32_t offset, uint32_t &value);
 
-// Unfragmented 2-chunk PNVM loader (matching BE200 UNFRAGMENTED_PNVM_PAYLOADS_NUMBER = 2).
+// 2-chunk PNVM loader supporting both fragmented (PERIPH_SCRATCH_MEM_DESC_ADDR_ARRAY, c110+)
+// and unfragmented contiguous staging verified against Linux pcie/ctxt-info-v2.c:474-671.
 class PnvmLoader {
     DmaAllocator &dma;
-    DmaBlock block{};
+    DmaBlock descBlock{};
+    DmaBlock chunkBlocks[2]{};
+    uint32_t totalSize = 0;
     bool kicked = false;
     bool ready = false;
     uint32_t lastStatus = 0;
@@ -102,15 +105,15 @@ public:
     PnvmLoader &operator=(const PnvmLoader &) = delete;
 
     bool stageAndKick(Pci &pci, Boot &boot, const uint8_t *chunk0, uint32_t len0,
-                      const uint8_t *chunk1, uint32_t len1);
+                      const uint8_t *chunk1, uint32_t len1, bool fragmented = true);
     bool completeNotification(const RxMessage &msg);
     void reset();
 
     bool isKicked() const { return kicked; }
     bool isReady() const { return ready; }
     uint32_t status() const { return lastStatus; }
-    uint64_t dmaAddr() const { return block.io; }
-    uint32_t dmaSize() const { return block.size; }
+    uint64_t dmaAddr() const { return descBlock ? descBlock.io : chunkBlocks[0].io; }
+    uint32_t dmaSize() const { return totalSize; }
 };
 
 // Gen3 TFH Host Command TX ring (queue 0, 128 x 256 B TFDs).

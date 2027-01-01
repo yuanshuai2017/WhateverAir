@@ -572,6 +572,7 @@ pub struct UcodeMeta<'a> {
     pub calib_event_trigger: u32,
     pub iml: &'a [u8],
     pub embedded_pnvm: &'a [u8],
+    pub fragmented_pnvm: bool,
 }
 
 /// Streaming TLV ucode parser for small kernel stacks: invokes `sink` in place without
@@ -594,6 +595,7 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
     let mut calib_event_trigger = 0u32;
     let mut iml: &'a [u8] = &[];
     let mut embedded_pnvm: &'a [u8] = &[];
+    let mut fragmented_pnvm = false;
     let mut lmac_count = 0usize;
     let mut umac_count = 0usize;
     let mut paging_count = 0usize;
@@ -690,6 +692,15 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
                     embedded_pnvm = payload;
                 }
             }
+            TLV_ENABLED_CAPABILITIES => {
+                if payload.len() != 8 {
+                    return Err(Error::TlvLength);
+                }
+                // IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG = bit 32 (index 1, bit 0).
+                if le32(payload, 0)? == 1 && (le32(payload, 4)? & 1) != 0 {
+                    fragmented_pnvm = true;
+                }
+            }
             _ => {}
         }
     }
@@ -708,6 +719,7 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
         calib_event_trigger,
         iml,
         embedded_pnvm,
+        fragmented_pnvm,
     })
 }
 

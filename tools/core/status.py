@@ -21,7 +21,11 @@ def wireless(loaded, devices, wifi):
         code = device.get("WACountry")
         if isinstance(code, str) and re.fullmatch("00|[A-Z]{2}", code):
             item["country"] = code
-        for prop, layout, keys in (
+        for key in ("WADeviceStep", "WADeviceResult"):
+            val = device.get(key)
+            if isinstance(val, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", val):
+                item[key] = val
+        for entry in (
             ("WARegionProbe", ("version","get51","set51","lastSetStatus","applied"),
              "get51 set51 lastSetStatus applied"),
             ("WAStation", diagnostics.FRONT, "enabled authorized channel scans completed scanFailures"),
@@ -29,8 +33,10 @@ def wireless(loaded, devices, wifi):
             wifi.radio_fields(),
             ("WADiscoveryProbe", diagnostics.DISCOVERY, "enabled linked bound"),
         ):
+            prop, layout, keys = entry[:3]
+            ver = entry[3] if len(entry) > 3 else None
             if prop in device:
-                row = diagnostics.snapshot(device[prop], layout)
+                row = diagnostics.snapshot(device[prop], layout, version=ver)
                 item[prop] = {k: row[k] for k in keys.split() if k in row}
         info.append(item)
     return {"loaded": active, "devices": info}

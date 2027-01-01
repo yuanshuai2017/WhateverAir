@@ -115,9 +115,13 @@ bool Board::stop(Radio &radio, Cause why) {
     }
     summary.online = 0;
     summary.exit = uint8_t(why);
+    // Capture pre-shutdown hardware trace before Machine::shutdown() resets boot/PNVM/ring state.
+    snapshot(m);
     const bool safe = m.shutdown(why);
     ++summary.stops;
-    refresh(radio);
+    m.session.snapshot(radio.metrics);
+    radio.metrics.link.txBudget = m.stationDepth(Ac::BestEffort);
+    hardware.generation = radio.metrics.generation = radio.publication;
     if (!safe) {
         radio.blocked = true;
         summary.isolated = 1;

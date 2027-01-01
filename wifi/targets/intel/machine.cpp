@@ -31,6 +31,7 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     phyConfig = images.phyConfig;
     calibFlowTrigger = images.calibFlowTrigger;
     calibEventTrigger = images.calibEventTrigger;
+    fragmentedPnvm = images.fragmentedPnvm;
     rxRestocked = false;
     aliveIrqSeen = false;
     initCompleteSeen = false;
@@ -294,7 +295,7 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             }
         }
         if (!pnvm.stageAndKick(pci, boot, selected.chunk0, selected.len0,
-                               selected.chunk1, selected.len1)) {
+                               selected.chunk1, selected.len1, fragmentedPnvm)) {
             faulted = true;
         }
         return;
@@ -309,7 +310,7 @@ void Machine::handleRx(const bz::RxMessage &msg) {
         // Verified against Linux mld/fw.c:261-345: send INIT_EXTENDED_CFG + PHY_CONFIGURATION_CMD
         // and wait for INIT_COMPLETE_NOTIF (0x00/0x04) before runtime config and MAC_CONFIG_CMD.
         uint16_t seq = 0;
-        bz::InitExtendedCfgCmd extCfg{1u << 2}; // IWL_INIT_NVM
+        bz::InitExtendedCfgCmd extCfg{1u << 2}; // BIT(IWL_INIT_PHY) per fw/api/alive.h:120
         bz::PhyCfgCmdV3 phyCfg{phyConfig, calibFlowTrigger, calibEventTrigger, {0, 0, 0, 0}};
         if (!cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::initExtendedCfg,
                             bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&extCfg),

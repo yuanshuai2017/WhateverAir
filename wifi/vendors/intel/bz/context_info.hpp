@@ -36,6 +36,14 @@ struct __attribute__((packed)) PrphScratchPnvmCfg {
     uint32_t reserved;
 };
 
+// PERIPH_SCRATCH_MEM_DESC_ADDR_ARRAY_S_VER_1 (fw/api/ctxt-info-v2.h:140-142):
+// Used when IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG (bit 32) is set in ucode capabilities.
+struct __attribute__((packed)) PrphScratchMemDescAddrArray {
+    uint64_t memDescs[maxDramEntry];
+};
+static_assert(sizeof(PrphScratchMemDescAddrArray) == 512,
+              "PrphScratchMemDescAddrArray size mismatch");
+
 struct __attribute__((packed)) PrphScratchHwmCfg {
     uint64_t hwmBaseAddr;
     uint32_t hwmSize;

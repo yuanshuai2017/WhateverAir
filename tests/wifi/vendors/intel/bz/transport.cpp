@@ -244,13 +244,14 @@ void testFullPhase1Pipeline() {
     assert(rxLog[0].notification && rxLog[0].groupId == cmdGroupLegacy && rxLog[0].cmd == cmdAliveNtfy);
     assert(boot.completeAlive(rxLog[0].payload.data(), uint32_t(rxLog[0].payload.size())) == BootStatus::Ok);
 
-    // 2. Stage and kick 2-chunk PNVM, verify PrphScratch.pnvmCfg + UMAC PRPH doorbell.
+    // 2. Stage and kick fragmented 2-chunk PNVM (matching c110 IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG),
+    //    verify PrphScratch.pnvmCfg points to PrphScratchMemDescAddrArray + UMAC PRPH doorbell.
     uint8_t pnvm0[16]{};
     uint8_t pnvm1[32]{};
     memset(pnvm0, 0xaa, sizeof(pnvm0));
     memset(pnvm1, 0xbb, sizeof(pnvm1));
     PnvmLoader pnvm(dma);
-    assert(pnvm.stageAndKick(pci, boot, pnvm0, sizeof(pnvm0), pnvm1, sizeof(pnvm1)));
+    assert(pnvm.stageAndKick(pci, boot, pnvm0, sizeof(pnvm0), pnvm1, sizeof(pnvm1), true));
     assert(pnvm.isKicked() && !pnvm.isReady());
     assert(pci.pnvmDoorbellRang);
 
@@ -258,9 +259,15 @@ void testFullPhase1Pipeline() {
     memcpy(&updatedScratch, dma.lookupMut(ci.prphScratchBaseAddr, sizeof(updatedScratch)), sizeof(updatedScratch));
     assert(updatedScratch.ctrlCfg.pnvmCfg.pnvmBaseAddr == pnvm.dmaAddr());
     assert(updatedScratch.ctrlCfg.pnvmCfg.pnvmSize == sizeof(pnvm0) + sizeof(pnvm1));
-    const uint8_t *pnvmMem = dma.lookupMut(pnvm.dmaAddr(), sizeof(pnvm0) + sizeof(pnvm1));
-    assert(pnvmMem && memcmp(pnvmMem, pnvm0, sizeof(pnvm0)) == 0);
-    assert(memcmp(pnvmMem + sizeof(pnvm0), pnvm1, sizeof(pnvm1)) == 0);
+    const uint8_t *descMem = dma.lookupMut(pnvm.dmaAddr(), sizeof(PrphScratchMemDescAddrArray));
+    assert(descMem != nullptr);
+    PrphScratchMemDescAddrArray arr{};
+    memcpy(&arr, descMem, sizeof(arr));
+    assert(arr.memDescs[0] != 0 && arr.memDescs[1] != 0 && arr.memDescs[2] == 0);
+    const uint8_t *seg0 = dma.lookupMut(arr.memDescs[0], sizeof(pnvm0));
+    const uint8_t *seg1 = dma.lookupMut(arr.memDescs[1], sizeof(pnvm1));
+    assert(seg0 && memcmp(seg0, pnvm0, sizeof(pnvm0)) == 0);
+    assert(seg1 && memcmp(seg1, pnvm1, sizeof(pnvm1)) == 0);
 
     // Hardware injects PNVM_INIT_COMPLETE_NTFY (group=0x0c, cmd=0xfe, status=0).
     PnvmInitCompleteNtfy pnvmDone{0};
@@ -336,6 +343,16 @@ void testFullPhase1Pipeline() {
     assert(!parseRxPacket(invalidPkt, sizeof(invalidPkt), parsedInvalid));
 
     // Clean teardown must leak zero DMA blocks.
+    pnvm.reset();
+    // Also verify unfragmented contiguous PNVM fallback (fragmented = false).
+    assert(pnvm.stageAndKick(pci, boot, pnvm0, sizeof(pnvm0), pnvm1, sizeof(pnvm1), false));
+    PrphScratch contigScratch{};
+    memcpy(&contigScratch, dma.lookupMut(ci.prphScratchBaseAddr, sizeof(contigScratch)), sizeof(contigScratch));
+    assert(contigScratch.ctrlCfg.pnvmCfg.pnvmBaseAddr == pnvm.dmaAddr());
+    assert(contigScratch.ctrlCfg.pnvmCfg.pnvmSize == sizeof(pnvm0) + sizeof(pnvm1));
+    const uint8_t *contigMem = dma.lookupMut(pnvm.dmaAddr(), sizeof(pnvm0) + sizeof(pnvm1));
+    assert(contigMem && memcmp(contigMem, pnvm0, sizeof(pnvm0)) == 0);
+    assert(memcmp(contigMem + sizeof(pnvm0), pnvm1, sizeof(pnvm1)) == 0);
     pnvm.reset();
     assert(boot.stop());
     rxRing.reset();

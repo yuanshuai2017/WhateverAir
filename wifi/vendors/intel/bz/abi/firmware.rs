@@ -27,6 +27,7 @@ pub struct BzUcodeTable {
     pub iml_len: u32,
     pub embedded_pnvm: *const u8,
     pub embedded_pnvm_len: u32,
+    pub fragmented_pnvm: u32,
     pub lmac_count: u32,
     pub umac_count: u32,
     pub paging_count: u32,
@@ -68,6 +69,7 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
     dst.iml_len = 0;
     dst.embedded_pnvm = ptr::null();
     dst.embedded_pnvm_len = 0;
+    dst.fragmented_pnvm = 0;
     dst.lmac_count = 0;
     dst.umac_count = 0;
     dst.paging_count = 0;
@@ -122,6 +124,7 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
                 meta.embedded_pnvm.as_ptr()
             };
             dst.embedded_pnvm_len = meta.embedded_pnvm.len() as u32;
+            dst.fragmented_pnvm = u32::from(meta.fragmented_pnvm);
             1
         }
         _ => 0,

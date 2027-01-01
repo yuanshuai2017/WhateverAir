@@ -45,7 +45,12 @@ BE200_FIELDS = (
 
 
 def radio_fields():
-    return "WABE200", BE200_FIELDS, "error alive pnvmReady ready"
+    return (
+        "WABE200",
+        BE200_FIELDS,
+        "error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted rxReadIdx csrInt gpCntrl",
+        2,
+    )
 
 
 def info():

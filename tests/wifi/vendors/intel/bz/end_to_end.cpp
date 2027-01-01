@@ -331,6 +331,18 @@ public:
             const uint32_t expected =
                 ((csr::uregDoorbellToIsr6 + csr::umacPrphOffset) & csr::prphMaskBz) | csr::prphAccessSizeDword;
             if (lastPrphWaddr == expected && value == csr::doorbellPnvmBit) {
+                const auto ci = readCi();
+                const auto sc = readScratch(ci);
+                assert(sc.ctrlCfg.pnvmCfg.pnvmBaseAddr != 0 && sc.ctrlCfg.pnvmCfg.pnvmSize == 48u);
+                const uint8_t *descMem = dma.lookupMut(sc.ctrlCfg.pnvmCfg.pnvmBaseAddr,
+                                                       sizeof(PrphScratchMemDescAddrArray));
+                assert(descMem != nullptr);
+                PrphScratchMemDescAddrArray arr{};
+                memcpy(&arr, descMem, sizeof(arr));
+                assert(arr.memDescs[0] != 0 && arr.memDescs[1] != 0 && arr.memDescs[2] == 0);
+                const uint8_t *seg0 = dma.lookupMut(arr.memDescs[0], 16);
+                const uint8_t *seg1 = dma.lookupMut(arr.memDescs[1], 32);
+                assert(seg0 && seg0[0] == 0xaa && seg1 && seg1[0] == 0xbb);
                 pnvmKicked = true;
                 PnvmInitCompleteNtfy done{0};
                 injectRx(cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 0, seqRxNotificationBit,
