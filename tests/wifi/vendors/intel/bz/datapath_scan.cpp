@@ -394,23 +394,23 @@ void testUmacScannerV18() {
     assert(data_cmd::rxMpduCmd == 0xc1);
     assert(scan_cmd::scanCompleteUmac == 0x0f);
 
-    // Deliver matching SCAN_COMPLETE_UMAC notification (status=1 -> aborted).
+    // Deliver matching SCAN_COMPLETE_UMAC notification (status=2 -> IWL_SCAN_OFFLOAD_ABORTED).
     ScanCompleteUmac comp{};
     comp.uid = scanner.uid();
-    comp.status = 1;
+    comp.status = 2; // IWL_SCAN_OFFLOAD_ABORTED (fw/api/scan.h:185)
     RxMessage compMsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit, true, false,
                       reinterpret_cast<const uint8_t *>(&comp), sizeof(comp)};
     assert(scanner.completeNotification(compMsg, doneOwner, wasAborted));
     assert(doneOwner == 77 && wasAborted && !scanner.isRunning());
 
-    // Repeated scans must keep uid < IWL_MAX_UMAC_SCANS (4) per Linux fw/api/scan.h:448.
+    // Repeated scans must keep uid < IWL_MAX_UMAC_SCANS (4) and treat status=1 (COMPLETED) as !aborted.
     for (unsigned round = 0; round < 6; ++round) {
         assert(scanner.start(100 + round, plan, region, mac, seq) == wa::Submission::Accepted);
         assert(scanner.uid() < 4u && scanner.uid() == 0u);
         assert(ring.acknowledge(seq));
         ScanCompleteUmac rc{};
         rc.uid = scanner.uid();
-        rc.status = 0;
+        rc.status = 1; // IWL_SCAN_OFFLOAD_COMPLETED (fw/api/scan.h:184)
         RxMessage rmsg{scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit, true, false,
                        reinterpret_cast<const uint8_t *>(&rc), sizeof(rc)};
         assert(scanner.completeNotification(rmsg, doneOwner, wasAborted));

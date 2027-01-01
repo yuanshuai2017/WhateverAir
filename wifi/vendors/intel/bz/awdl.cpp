@@ -9,32 +9,6 @@ bool samePhy(const LinkPhy &a, const LinkPhy &b) {
            a.vhtTxMcs == b.vhtTxMcs && a.heTxMcs == b.heTxMcs;
 }
 
-uint8_t encodeTlcWidth(uint8_t widthMHz) {
-    switch (widthMHz) {
-        case 20: return tlc_cw::mhz20;
-        case 40: return tlc_cw::mhz40;
-        case 80: return tlc_cw::mhz80;
-        case 160: return tlc_cw::mhz160;
-        default: return tlc_cw::mhz20;
-    }
-}
-
-uint32_t mcsMaskFromVhtCode(uint16_t map, unsigned nssIdx) {
-    const unsigned code = (unsigned(map) >> (nssIdx * 2u)) & 3u;
-    if (code == 0u) return 0xffu;   // MCS 0..7
-    if (code == 1u) return 0x1ffu;  // MCS 0..8
-    if (code == 2u) return 0x3ffu;  // MCS 0..9
-    return 0u;
-}
-
-uint32_t mcsMaskFromHeCode(uint16_t map, unsigned nssIdx) {
-    const unsigned code = (unsigned(map) >> (nssIdx * 2u)) & 3u;
-    if (code == 0u) return 0xffu;   // MCS 0..7
-    if (code == 1u) return 0x3ffu;  // MCS 0..9
-    if (code == 2u) return 0xfffu;  // MCS 0..11
-    return 0u;
-}
-
 void fillAwdlAcQos(AcQos (&ac)[5]) {
     // BZ FW order: 0=BK, 1=BE, 2=VI, 3=VO, 4=BE fallback; fifosMask = BIT(txf).
     static constexpr struct { uint16_t cwMin, cwMax, txop; uint8_t aifsn; } defs[4] = {
@@ -86,9 +60,11 @@ bool AwdlController::sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq) {
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
-bool AwdlController::sendLink(CtxtAction action, bool active, uint32_t phyId, ChannelSpec ch, uint16_t &seq) {
-    // Verified against Linux mld/link.c:59-84,469-545: ADD creates inactive link (phyId=0xffffffff),
-    // MODIFY activates/deactivates, REMOVE carries only link_id + phyId=0xffffffff.
+bool AwdlController::sendLink(CtxtAction action, bool active, uint32_t modifyMask,
+                              uint32_t phyId, ChannelSpec ch, uint16_t &seq) {
+    // Verified against Linux fw/api/mac-cfg.h:496,642-657 & mld/mac80211.c:1311-1337:
+    // - ADD creates inactive link (phy_id = 0xffffffff); MODIFY binds phy_id while active=0 BEFORE
+    //   activating with active=1; short_slot is boolean 0/1; never set BEACON_TIMING while unassociated.
     LinkConfigCmd req{};
     req.action = uint32_t(action);
     req.linkId = awdl_id::linkId;
@@ -100,22 +76,19 @@ bool AwdlController::sendLink(CtxtAction action, bool active, uint32_t phyId, Ch
         __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
     } else {
         req.macId = awdl_id::macId;
-        req.phyId = active ? phyId : 0xffffffffu;
+        req.phyId = phyId;
         __builtin_memcpy(req.localLinkAddr, localMac.bytes, 6);
         req.active = active ? 1u : 0u;
-        req.modifyMask = link_modify::active;
-        if (active) {
-            req.modifyMask |= link_modify::ratesInfo | link_modify::qosParams | link_modify::beaconTiming;
-            req.cckRates = (ch.band == 2) ? 0x0fu : 0u;
-            req.ofdmRates = 0xffu;
-            req.shortSlot = 0x10u;
-            req.qosFlags = 0x01u;
-            fillAwdlAcQos(req.ac);
-            req.bi = 100u;
-            req.dtimInterval = 1u;
-            __builtin_memcpy(req.refBssidAddr, bssid.bytes, 6);
-            __builtin_memcpy(req.ibssBssidAddr, bssid.bytes, 6);
-        }
+        req.modifyMask = modifyMask;
+        req.cckRates = (ch.band == 2) ? 0x0fu : 0u;
+        req.ofdmRates = 0xffu;
+        req.shortSlot = 1u;
+        req.qosFlags = 0x01u;
+        fillAwdlAcQos(req.ac);
+        req.bi = 100u;
+        req.dtimInterval = 100u;
+        __builtin_memcpy(req.refBssidAddr, bssid.bytes, 6);
+        __builtin_memcpy(req.ibssBssidAddr, bssid.bytes, 6);
     }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::linkConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
@@ -133,43 +106,17 @@ bool AwdlController::sendSta(const MacAddress &remote, const LinkPhy &phy, uint1
     req.ackEnabled = 1u;
     req.txAmpduSpacing = 4u; // 2 us spacing
     req.txAmpduMaxSize = phy.he() ? 7u : (phy.vht() ? 6u : 3u);
+    if (phy.he()) __builtin_memset(&req.pktExt, 7, sizeof(req.pktExt));
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::staConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
 
 bool AwdlController::sendTlc(const LinkPhy &phy, uint16_t &seq) {
-    const ChannelSpec op = phy.channel ? phy.operating() : activeChannel;
-    if (!op.valid()) return false;
-
     TlcConfigCmdV6 req{};
-    req.staMask = 1u << awdl_id::primaryStaId;
-    req.phyId = activePhyId;
-    req.maxChWidth = encodeTlcWidth(op.widthMHz);
-    req.chains = (phy.active() && phy.streams >= 2) ? tlc_chains::chainAb : tlc_chains::chainA;
-    req.nonHtRates = (op.band == 2) ? 0x0fffu : 0x0ff0u;
-    req.maxMpduLen = awdl_id::maxMpduLen;
-
-    if (phy.mode == PhyMode::He) {
-        req.mode = tlc_mode::he;
-        req.flags = tlc_flags::ldpc | tlc_flags::stbc;
-        req.htRates[0][0] = mcsMaskFromHeCode(phy.heTxMcs, 0);
-        if (phy.streams >= 2) req.htRates[1][0] = mcsMaskFromHeCode(phy.heTxMcs, 1);
-    } else if (phy.mode == PhyMode::Vht) {
-        req.mode = tlc_mode::vht;
-        req.flags = tlc_flags::ldpc | tlc_flags::stbc;
-        req.sgiChWidthSupp = uint8_t((1u << tlc_cw::mhz20) | (1u << tlc_cw::mhz40) | (1u << tlc_cw::mhz80));
-        req.htRates[0][0] = mcsMaskFromVhtCode(phy.vhtTxMcs, 0);
-        if (phy.streams >= 2) req.htRates[1][0] = mcsMaskFromVhtCode(phy.vhtTxMcs, 1);
-    } else if (phy.mode == PhyMode::Ht) {
-        req.mode = tlc_mode::ht;
-        req.flags = tlc_flags::ldpc;
-        req.sgiChWidthSupp = uint8_t((1u << tlc_cw::mhz20) | (1u << tlc_cw::mhz40));
-        req.htRates[0][0] = phy.htMcs[0];
-        if (phy.streams >= 2) req.htRates[1][0] = phy.htMcs[1];
-    } else {
-        req.mode = tlc_mode::nonHt;
+    if (!buildTlcConfig(1u << awdl_id::primaryStaId, activePhyId, activeChannel, phy,
+                        awdl_id::maxMpduLen, req)) {
+        return false;
     }
-
     return cmd.submit(pci, awdl_cmd::grpDataPath, awdl_cmd::tlcConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);
 }
@@ -261,8 +208,8 @@ bool AwdlController::tune(ChannelSpec target, ChannelSpec stationHome) {
 
     // If PHY assignment changes (shared PHY 0 <-> own PHY 2), deactivate and remove LINK 3 before re-adding.
     if (linkInstalled && activePhyId != desiredPhyId) {
-        if (!sendLink(CtxtAction::Modify, false, activePhyId, activeChannel, seq) ||
-            !sendLink(CtxtAction::Remove, false, activePhyId, activeChannel, seq)) {
+        if (!sendLink(CtxtAction::Modify, false, link_modify::active, activePhyId, activeChannel, seq) ||
+            !sendLink(CtxtAction::Remove, false, 0u, 0xffffffffu, activeChannel, seq)) {
             return false;
         }
         linkInstalled = false;
@@ -282,10 +229,22 @@ bool AwdlController::tune(ChannelSpec target, ChannelSpec stationHome) {
     }
 
     if (!linkInstalled) {
-        if (!sendLink(CtxtAction::Add, false, desiredPhyId, target, seq)) return false;
+        // Bind PHY while link is STILL inactive (active=0) before activating (mld/mac80211.c:1311-1337).
+        if (!sendLink(CtxtAction::Add, false, 0u, 0xffffffffu, target, seq)) return false;
         linkInstalled = true;
+        if (!sendLink(CtxtAction::Modify, false, link_modify::ratesInfo, desiredPhyId, target, seq)) {
+            return false;
+        }
+        if (!sendLink(CtxtAction::Modify, true, link_modify::active | link_modify::qosParams,
+                      desiredPhyId, target, seq)) {
+            return false;
+        }
+    } else {
+        if (!sendLink(CtxtAction::Modify, true, link_modify::ratesInfo | link_modify::qosParams,
+                      desiredPhyId, target, seq)) {
+            return false;
+        }
     }
-    if (!sendLink(CtxtAction::Modify, true, desiredPhyId, target, seq)) return false;
 
     activePhyId = desiredPhyId;
     activeChannel = target;
@@ -296,8 +255,8 @@ bool AwdlController::leaveChannel() {
     if (!clearStaAndBa()) return false;
     uint16_t seq = 0;
     if (linkInstalled) {
-        if (!sendLink(CtxtAction::Modify, false, activePhyId, activeChannel, seq) ||
-            !sendLink(CtxtAction::Remove, false, activePhyId, activeChannel, seq)) {
+        if (!sendLink(CtxtAction::Modify, false, link_modify::active, activePhyId, activeChannel, seq) ||
+            !sendLink(CtxtAction::Remove, false, 0u, 0xffffffffu, activeChannel, seq)) {
             return false;
         }
         linkInstalled = false;

@@ -185,10 +185,11 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     assert(awdl.setIdentity(awdlMac, true).state == Setting::Refused);
     ackAll(ring, pci.cmds);
 
-    // 2. Tune cross-channel MCC (station on ch 36, AWDL on ch 149 80 MHz) -> PHY 2 + LINK 3 ADD(inactive) + MODIFY(active)!
+    // 2. Tune cross-channel MCC (station on ch 36, AWDL on ch 149 80 MHz) ->
+    //    PHY 2 + LINK 3 ADD(inactive) + MODIFY(bind PHY 2 while inactive) + MODIFY(activate)!
     assert(awdl.tune(ch149, ch36));
     assert(awdl.hasLink() && awdl.usesOwnPhy() && awdl.phyId() == awdl_id::ownPhyId && awdl.channel() == ch149);
-    assert(pci.cmds.size() == 3);
+    assert(pci.cmds.size() == 4);
     PhyContextCmd pc{};
     assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
@@ -202,7 +203,13 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
            lc.macId == awdl_id::macId && lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
     memcpy(&lc, pci.cmds[2].body.data(), sizeof(lc));
     assert(lc.action == uint32_t(CtxtAction::Modify) && lc.linkId == awdl_id::linkId &&
-           lc.macId == awdl_id::macId && lc.phyId == awdl_id::ownPhyId && lc.active == 1);
+           lc.macId == awdl_id::macId && lc.phyId == awdl_id::ownPhyId && lc.active == 0 &&
+           lc.shortSlot == 1u && (lc.modifyMask & link_modify::beaconTiming) == 0);
+    memcpy(&lc, pci.cmds[3].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify) && lc.linkId == awdl_id::linkId &&
+           lc.macId == awdl_id::macId && lc.phyId == awdl_id::ownPhyId && lc.active == 1 &&
+           lc.shortSlot == 1u && (lc.modifyMask & link_modify::active) != 0 &&
+           (lc.modifyMask & link_modify::beaconTiming) == 0);
     ackAll(ring, pci.cmds);
 
     // Redundant tune to same channel/mode is a zero-command no-op!
@@ -299,14 +306,16 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     ackAll(ring, pci.cmds);
 
     // 9. Same-channel home sharing (station on ch 149 80 MHz, AWDL on ch 149 80 MHz):
-    //    MUST bind LINK 3 directly to Station PHY 0 with ZERO PHY 2 allocation!
+    //    MUST bind LINK 3 directly to Station PHY 0 (while inactive, then activate) with ZERO PHY 2 allocation!
     assert(awdl.tune(ch149, ch149));
     assert(awdl.hasLink() && !awdl.usesOwnPhy() && awdl.phyId() == 0);
-    assert(pci.cmds.size() == 2 && pci.cmds[0].cmd == mld_cmd::linkConfig &&
-           pci.cmds[1].cmd == mld_cmd::linkConfig);
+    assert(pci.cmds.size() == 3 && pci.cmds[0].cmd == mld_cmd::linkConfig &&
+           pci.cmds[1].cmd == mld_cmd::linkConfig && pci.cmds[2].cmd == mld_cmd::linkConfig);
     memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
     assert(lc.action == uint32_t(CtxtAction::Add) && lc.phyId == 0xffffffffu && lc.active == 0);
     memcpy(&lc, pci.cmds[1].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Modify) && lc.phyId == 0 && lc.active == 0);
+    memcpy(&lc, pci.cmds[2].body.data(), sizeof(lc));
     assert(lc.action == uint32_t(CtxtAction::Modify) && lc.phyId == 0 && lc.active == 1 &&
            lc.linkId == awdl_id::linkId && lc.macId == awdl_id::macId);
     ackAll(ring, pci.cmds);

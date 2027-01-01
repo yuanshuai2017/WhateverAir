@@ -135,7 +135,11 @@ public:
     unsigned mgmtTxCount = 0;
     unsigned macRemoveCount = 0;
     unsigned macAddCount = 0;
+    bool staMacAssoc = false;
+    uint32_t link0BoundPhy = 0xffffffffu;
+    bool link0Active = false;
     unsigned linkModifyCount = 0;
+    unsigned staTlcCount = 0;
     LinkConfigCmd lastLinkModify{};
     std::vector<SecKeyCapture> secKeys;
     std::vector<TxCapture> txFrames;
@@ -574,23 +578,49 @@ public:
                 if (mc.action == uint32_t(CtxtAction::Add)) {
                     assert(mc.client.isAssoc == 0 && mc.client.assocId == 0 &&
                            "Adding a MAC context with is_assoc=1 is forbidden in BE200 FW");
+                    staMacAssoc = false;
                     ++macAddCount;
-                }
-                if (mc.action == uint32_t(CtxtAction::Remove)) {
+                } else if (mc.action == uint32_t(CtxtAction::Modify)) {
+                    staMacAssoc = (mc.client.isAssoc != 0);
+                } else if (mc.action == uint32_t(CtxtAction::Remove)) {
                     assert(mc.macType == 0 && mc.filterFlags == 0 &&
                            "MAC_CONFIG_CMD REMOVE must clear macType/filterFlags");
+                    staMacAssoc = false;
                     ++macRemoveCount;
                 }
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::linkConfig) {
                 LinkConfigCmd lc{};
                 memcpy(&lc, buf + sizeof(wh), sizeof(lc));
+                assert(lc.shortSlot <= 1u && "LINK_CONFIG_CMD short_slot must be boolean 0/1");
                 if (lc.action == uint32_t(CtxtAction::Add)) {
                     assert(lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
-                }
-                if (lc.action == uint32_t(CtxtAction::Modify)) {
+                    link0BoundPhy = 0xffffffffu;
+                    link0Active = false;
+                } else if (lc.action == uint32_t(CtxtAction::Modify)) {
+                    if (!staMacAssoc) {
+                        assert((lc.modifyMask & link_modify::beaconTiming) == 0 &&
+                               "LINK_CONTEXT_MODIFY_BEACON_TIMING is forbidden before assoc");
+                    }
+                    if (!link0Active && lc.active == 0u) {
+                        link0BoundPhy = lc.phyId;
+                    } else if (!link0Active && lc.active == 1u) {
+                        assert(link0BoundPhy != 0xffffffffu &&
+                               "PHY ID must be bound while link is inactive before activating");
+                        link0Active = true;
+                    } else if (link0Active && lc.active == 0u) {
+                        link0Active = false;
+                    }
                     ++linkModifyCount;
                     lastLinkModify = lc;
+                } else if (lc.action == uint32_t(CtxtAction::Remove)) {
+                    assert(!link0Active && lc.phyId == 0xffffffffu);
+                    link0BoundPhy = 0xffffffffu;
                 }
+            } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::tlcConfig) {
+                assert(wh.length == sizeof(TlcConfigCmdV6));
+                TlcConfigCmdV6 tlc{};
+                memcpy(&tlc, buf + sizeof(wh), sizeof(tlc));
+                if (tlc.staMask == 1u) ++staTlcCount;
             } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::secKey) {
                 SecKeyCmd sk{};
                 memcpy(&sk, buf + sizeof(wh), sizeof(sk));
@@ -605,7 +635,7 @@ public:
                 injectAirFrame(36, bcn.data(), uint16_t(bcn.size()), 100000u);
                 ScanCompleteUmac comp{};
                 comp.uid = req.uid;
-                comp.status = 0;
+                comp.status = 1; // IWL_SCAN_OFFLOAD_COMPLETED (fw/api/scan.h:184)
                 injectRx(scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&comp), sizeof(comp));
             }
@@ -906,7 +936,7 @@ void testOpenStationLifecycle() {
         }
     }
     assert(host.joinedFlag && host.joinedAid == 5 && machine.session.online());
-    assert(machine.mldState().isAssociated());
+    assert(machine.mldState().isAssociated() && pci.staTlcCount >= 1);
 
     // 3. Bidirectional Ethernet TX -> 802.11 (encryptDis set) -> Sim AP echo -> Host::ethernet!
     uint8_t eth[60]{};

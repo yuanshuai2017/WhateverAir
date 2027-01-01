@@ -41,6 +41,12 @@ namespace scan_chan_flags {
 constexpr uint8_t enableChanOrder = 1u << 5; // IWL_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER
 } // namespace scan_chan_flags
 
+// Verified against Linux fw/api/scan.h:183-186 (enum iwl_scan_offload_complete_status).
+namespace scan_complete_status {
+constexpr uint8_t completed = 1u;
+constexpr uint8_t aborted = 2u;
+} // namespace scan_complete_status
+
 constexpr unsigned scanMaxChansV4 = 68;
 constexpr unsigned scanProbeOptionMax = 20;
 constexpr unsigned scanShortSsidMax = 8;

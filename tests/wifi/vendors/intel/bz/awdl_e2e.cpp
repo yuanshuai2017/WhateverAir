@@ -118,6 +118,7 @@ public:
     unsigned link3Removes = 0;
     unsigned phy0Removes = 0;
     bool link3ActiveWhenPhy0Removed = false;
+    uint32_t link3BoundPhy = 0xffffffffu;
     bool link3CurrentlyActive = false;
     unsigned tlcConfigs = 0;
     TlcConfigCmdV6 lastTlc{};
@@ -395,16 +396,32 @@ public:
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::linkConfig) {
                 LinkConfigCmd lc{};
                 memcpy(&lc, buf + sizeof(wh), sizeof(lc));
+                assert(lc.shortSlot <= 1u && "LINK_CONFIG_CMD short_slot must be boolean 0/1");
                 if (lc.action == uint32_t(CtxtAction::Add)) {
                     assert(lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
+                    if (lc.linkId == awdl_id::linkId) {
+                        link3BoundPhy = 0xffffffffu;
+                        link3CurrentlyActive = false;
+                    }
                 }
                 if (lc.linkId == awdl_id::linkId) {
-                    if (lc.action == uint32_t(CtxtAction::Modify) && lc.active == 1u) {
-                        link3CurrentlyActive = true;
-                        if (lc.phyId == 0) ++link3AddsOnPhy0;
-                        else if (lc.phyId == awdl_id::ownPhyId) ++link3AddsOnPhy2;
+                    assert((lc.modifyMask & link_modify::beaconTiming) == 0 &&
+                           "Unassociated AWDL link must never set LINK_CONTEXT_MODIFY_BEACON_TIMING");
+                    if (lc.action == uint32_t(CtxtAction::Modify)) {
+                        if (!link3CurrentlyActive && lc.active == 0u) {
+                            link3BoundPhy = lc.phyId;
+                        } else if (!link3CurrentlyActive && lc.active == 1u) {
+                            assert(link3BoundPhy != 0xffffffffu &&
+                                   "AWDL LINK 3 must bind phyId while inactive before activating");
+                            link3CurrentlyActive = true;
+                            if (link3BoundPhy == 0) ++link3AddsOnPhy0;
+                            else if (link3BoundPhy == awdl_id::ownPhyId) ++link3AddsOnPhy2;
+                        } else if (link3CurrentlyActive && lc.active == 0u) {
+                            link3CurrentlyActive = false;
+                        }
                     } else if (lc.action == uint32_t(CtxtAction::Remove)) {
-                        link3CurrentlyActive = false;
+                        assert(!link3CurrentlyActive && lc.phyId == 0xffffffffu);
+                        link3BoundPhy = 0xffffffffu;
                         ++link3Removes;
                     }
                 }
@@ -417,8 +434,12 @@ public:
                 }
             } else if (wh.groupId == awdl_cmd::grpDataPath && wh.cmd == awdl_cmd::tlcConfig) {
                 assert(wh.length == sizeof(TlcConfigCmdV6));
-                memcpy(&lastTlc, buf + sizeof(wh), sizeof(lastTlc));
-                ++tlcConfigs;
+                TlcConfigCmdV6 tmp{};
+                memcpy(&tmp, buf + sizeof(wh), sizeof(tmp));
+                if (tmp.staMask == (1u << awdl_id::primaryStaId)) {
+                    lastTlc = tmp;
+                    ++tlcConfigs;
+                }
             } else if (wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanReqUmac) {
                 ScanReqUmacV18 req{};
                 memcpy(&req, buf + sizeof(wh), sizeof(req));
@@ -427,6 +448,7 @@ public:
                 injectAirFrame(apChannel, bcn.data(), uint16_t(bcn.size()));
                 ScanCompleteUmac comp{};
                 comp.uid = req.uid;
+                comp.status = 1; // IWL_SCAN_OFFLOAD_COMPLETED (fw/api/scan.h:184)
                 injectRx(scan_cmd::grpLegacy, scan_cmd::scanCompleteUmac, 0, seqRxNotificationBit,
                          reinterpret_cast<const uint8_t *>(&comp), sizeof(comp));
             }

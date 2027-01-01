@@ -124,7 +124,9 @@ bool UmacScanner::completeNotification(const RxMessage &msg, uint64_t &outOwnerI
     if (comp.uid != activeUid) return false;
 
     outOwnerId = activeOwner;
-    outAborted = (comp.status != 0);
+    // Verified against Linux fw/api/scan.h:183-186 & mld/scan.c:2030:
+    // IWL_SCAN_OFFLOAD_COMPLETED == 1, IWL_SCAN_OFFLOAD_ABORTED == 2.
+    outAborted = (comp.status != scan_complete_status::completed);
     running = false;
     cancelling = false;
     activeOwner = 0;

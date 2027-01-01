@@ -180,8 +180,10 @@ void testStationLifecycleAndPersistentMac0() {
     ap.capability = 0x400; // shortSlot
     assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
     assert(mld.hasLink() && !mld.isAssociated());
-    // Expect PHY_CONTEXT(ADD), LINK_CONFIG(ADD inactive, phyId=0xffffffff), LINK_CONFIG(MODIFY active, phyId=0), STA_CONFIG(ADD).
-    assert(pci.cmds.size() == 4);
+    // Expect Linux mld/mac80211.c:1311-1337 5-step prepare:
+    // PHY(ADD) -> LINK(ADD inactive, phyId=0xffffffff) -> LINK(MODIFY bind phyId=0 while inactive, shortSlot=1)
+    //          -> LINK(MODIFY activate active=1, NO beaconTiming before assoc) -> STA(ADD).
+    assert(pci.cmds.size() == 5);
     assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
     {
@@ -190,23 +192,32 @@ void testStationLifecycleAndPersistentMac0() {
         assert(pc0.lmacId == 0u && pc0.ci.channel == 149 &&
                pc0.secondaryCtrlChnlLoc == uint8_t(pc0.ci.ctrlPos ^ 0x4u));
     }
-    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig &&
-           pci.cmds[1].version == mld_cmd::wireVersion);
+    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig);
     {
         LinkConfigCmd lcAdd{};
         memcpy(&lcAdd, pci.cmds[1].body.data(), sizeof(lcAdd));
         assert(lcAdd.action == uint32_t(CtxtAction::Add) && lcAdd.phyId == 0xffffffffu &&
                lcAdd.active == 0 && lcAdd.modifyMask == 0);
     }
-    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::linkConfig &&
-           pci.cmds[2].version == mld_cmd::wireVersion);
+    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::linkConfig);
     {
-        LinkConfigCmd lcMod{};
-        memcpy(&lcMod, pci.cmds[2].body.data(), sizeof(lcMod));
-        assert(lcMod.action == uint32_t(CtxtAction::Modify) && lcMod.phyId == 0u && lcMod.active == 1u);
+        LinkConfigCmd lcBind{};
+        memcpy(&lcBind, pci.cmds[2].body.data(), sizeof(lcBind));
+        assert(lcBind.action == uint32_t(CtxtAction::Modify) && lcBind.phyId == 0u &&
+               lcBind.active == 0u && lcBind.shortSlot == 1u &&
+               (lcBind.modifyMask & link_modify::beaconTiming) == 0);
     }
-    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::staConfig &&
-           pci.cmds[3].version == mld_cmd::wireVersion);
+    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::linkConfig);
+    {
+        LinkConfigCmd lcAct{};
+        memcpy(&lcAct, pci.cmds[3].body.data(), sizeof(lcAct));
+        assert(lcAct.action == uint32_t(CtxtAction::Modify) && lcAct.phyId == 0u &&
+               lcAct.active == 1u && lcAct.shortSlot == 1u &&
+               (lcAct.modifyMask & link_modify::active) != 0 &&
+               (lcAct.modifyMask & link_modify::beaconTiming) == 0);
+    }
+    assert(pci.cmds[4].groupId == mld_cmd::grpMacConf && pci.cmds[4].cmd == mld_cmd::staConfig &&
+           pci.cmds[4].version == mld_cmd::wireVersion);
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
     // 3. Bind after association: widen to HE80 (ch 149 center 155), AID=7, WMM active.
@@ -218,8 +229,9 @@ void testStationLifecycleAndPersistentMac0() {
     phy.streams = 2;
     assert(mld.bind(7, wmm, phy));
     assert(mld.isAssociated());
-    // Expect PHY_CONTEXT(MODIFY 80MHz), MAC_CONFIG(MODIFY isAssoc=1 aid=7 he=1), LINK_CONFIG(MODIFY), STA_CONFIG(MODIFY).
-    assert(pci.cmds.size() == 4);
+    // Expect PHY(MODIFY 80MHz), MAC(MODIFY isAssoc=1 aid=7 he=1), LINK(MODIFY beaconTiming + dtimInterval=200),
+    // STA(MODIFY pktExt=7), TLC_MNG_CONFIG_CMD v6 (staMask=1, phyId=0, HE80).
+    assert(pci.cmds.size() == 5);
     PhyContextCmd pc{};
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
     assert(pc.action == uint32_t(CtxtAction::Modify) && pc.ci.width == phy_width::mhz80 &&
@@ -228,6 +240,22 @@ void testStationLifecycleAndPersistentMac0() {
     memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
     assert(mc.action == uint32_t(CtxtAction::Modify) && mc.client.isAssoc == 1 && mc.client.assocId == 7 &&
            mc.wifiGen.heSupport == 1);
+    {
+        LinkConfigCmd lcAssoc{};
+        memcpy(&lcAssoc, pci.cmds[2].body.data(), sizeof(lcAssoc));
+        assert(lcAssoc.action == uint32_t(CtxtAction::Modify) && lcAssoc.active == 1u &&
+               lcAssoc.shortSlot == 1u && lcAssoc.bi == 100u && lcAssoc.dtimInterval == 200u &&
+               (lcAssoc.modifyMask & link_modify::beaconTiming) != 0);
+        StaCfgCmd scAssoc{};
+        memcpy(&scAssoc, pci.cmds[3].body.data(), sizeof(scAssoc));
+        assert(scAssoc.staId == 0u && scAssoc.assocId == 7u && scAssoc.pktExt.qamTh[0][0][0] == 7u);
+        assert(pci.cmds[4].groupId == mld_cmd::grpDataPath && pci.cmds[4].cmd == mld_cmd::tlcConfig &&
+               pci.cmds[4].body.size() == sizeof(TlcConfigCmdV6));
+        TlcConfigCmdV6 tlc{};
+        memcpy(&tlc, pci.cmds[4].body.data(), sizeof(tlc));
+        assert(tlc.staMask == 1u && tlc.phyId == 0u && tlc.mode == tlc_mode::he &&
+               tlc.maxChWidth == tlc_cw::mhz80 && tlc.chains == tlc_chains::chainAb);
+    }
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
     // 4. Install PTK and GTK (CCMP-128).

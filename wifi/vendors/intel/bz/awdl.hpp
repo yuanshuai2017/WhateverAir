@@ -19,57 +19,16 @@ constexpr uint16_t maxMpduLen = 3839;  // Matches 4 KiB RX buffer & TLC sweet sp
 
 // Verified directly from c110.ucode TLV 48 (CMD_VERSIONS) & Linux fw/api/{rs.h,datapath.h}.
 namespace awdl_cmd {
-constexpr uint8_t grpDataPath = 0x05;
-constexpr uint8_t tlcConfig = 0x0f;       // TLC_MNG_CONFIG_CMD (44 B, wire version 0)
-constexpr uint8_t rxBaidConfig = 0x16;    // RX_BAID_ALLOCATION_CONFIG_CMD (16 B, wire version 0)
+constexpr uint8_t grpDataPath = mld_cmd::grpDataPath;
+constexpr uint8_t tlcConfig = mld_cmd::tlcConfig; // TLC_MNG_CONFIG_CMD (44 B, wire version 0)
+constexpr uint8_t rxBaidConfig = 0x16;            // RX_BAID_ALLOCATION_CONFIG_CMD (16 B, wire version 0)
 } // namespace awdl_cmd
-
-namespace tlc_cw {
-constexpr uint8_t mhz20 = 0;
-constexpr uint8_t mhz40 = 1;
-constexpr uint8_t mhz80 = 2;
-constexpr uint8_t mhz160 = 3;
-} // namespace tlc_cw
-
-namespace tlc_mode {
-constexpr uint8_t nonHt = 0;
-constexpr uint8_t ht = 1;
-constexpr uint8_t vht = 2;
-constexpr uint8_t he = 3;
-} // namespace tlc_mode
-
-namespace tlc_chains {
-constexpr uint8_t chainA = 1u << 0;
-constexpr uint8_t chainB = 1u << 1;
-constexpr uint8_t chainAb = chainA | chainB;
-} // namespace tlc_chains
-
-namespace tlc_flags {
-constexpr uint16_t stbc = 1u << 0;
-constexpr uint16_t ldpc = 1u << 1;
-} // namespace tlc_flags
 
 namespace rx_baid_action {
 constexpr uint32_t add = 0;
 constexpr uint32_t modify = 1;
 constexpr uint32_t remove = 2;
 } // namespace rx_baid_action
-
-// Verified against Linux fw/api/rs.h (struct iwl_tlc_config_cmd, TLC_MNG_CONFIG_CMD_API_S_VER_6).
-struct __attribute__((packed)) TlcConfigCmdV6 {
-    uint32_t staMask;
-    uint32_t phyId;
-    uint8_t maxChWidth;
-    uint8_t mode;
-    uint8_t chains;
-    uint8_t sgiChWidthSupp;
-    uint16_t flags;
-    uint16_t nonHtRates;
-    uint32_t htRates[2][3];
-    uint16_t maxMpduLen;
-    uint16_t maxTxOp;
-};
-static_assert(sizeof(TlcConfigCmdV6) == 44);
 
 // Verified against Linux fw/api/datapath.h (struct iwl_rx_baid_cfg_cmd, ver 2 on c110).
 struct __attribute__((packed)) RxBaidCfgCmdV2 {
@@ -126,7 +85,7 @@ class AwdlController {
 
     bool sendMac(CtxtAction action, uint16_t &seq);
     bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
-    bool sendLink(CtxtAction action, bool active, uint32_t phyId, ChannelSpec ch, uint16_t &seq);
+    bool sendLink(CtxtAction action, bool active, uint32_t modifyMask, uint32_t phyId, ChannelSpec ch, uint16_t &seq);
     bool sendSta(const MacAddress &remote, const LinkPhy &phy, uint16_t &seq);
     bool sendTlc(const LinkPhy &phy, uint16_t &seq);
     bool clearStaAndBa();

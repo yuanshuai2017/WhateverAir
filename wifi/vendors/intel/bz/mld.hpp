@@ -34,6 +34,7 @@ constexpr uint8_t auxSta = 0x0b;             // grpMacConf, AUX_STA_CMD (16 B)
 constexpr uint8_t staRemove = 0x0c;          // grpMacConf, STA_REMOVE_CMD (4 B)
 
 constexpr uint8_t rfhQueueConfig = 0x0d;     // grpDataPath, RFH_QUEUE_CONFIG_CMD (4 B)
+constexpr uint8_t tlcConfig = 0x0f;          // grpDataPath, TLC_MNG_CONFIG_CMD (v6, 44 B)
 constexpr uint8_t scdQueueConfig = 0x17;     // grpDataPath, SCD_QUEUE_CONFIG_CMD (36 B)
 constexpr uint8_t secKey = 0x18;             // grpDataPath, SEC_KEY_CMD (80 B)
 
@@ -111,6 +112,47 @@ constexpr uint8_t mhz40 = 1;
 constexpr uint8_t mhz80 = 2;
 constexpr uint8_t mhz160 = 3;
 } // namespace phy_width
+
+namespace tlc_cw {
+constexpr uint8_t mhz20 = 0;
+constexpr uint8_t mhz40 = 1;
+constexpr uint8_t mhz80 = 2;
+constexpr uint8_t mhz160 = 3;
+} // namespace tlc_cw
+
+namespace tlc_mode {
+constexpr uint8_t nonHt = 0;
+constexpr uint8_t ht = 1;
+constexpr uint8_t vht = 2;
+constexpr uint8_t he = 3;
+} // namespace tlc_mode
+
+namespace tlc_chains {
+constexpr uint8_t chainA = 1u << 0;
+constexpr uint8_t chainB = 1u << 1;
+constexpr uint8_t chainAb = chainA | chainB;
+} // namespace tlc_chains
+
+namespace tlc_flags {
+constexpr uint16_t stbc = 1u << 0;
+constexpr uint16_t ldpc = 1u << 1;
+} // namespace tlc_flags
+
+// Verified against Linux fw/api/rs.h (struct iwl_tlc_config_cmd, TLC_MNG_CONFIG_CMD_API_S_VER_6).
+struct __attribute__((packed)) TlcConfigCmdV6 {
+    uint32_t staMask;
+    uint32_t phyId;
+    uint8_t maxChWidth;
+    uint8_t mode;
+    uint8_t chains;
+    uint8_t sgiChWidthSupp;
+    uint16_t flags;
+    uint16_t nonHtRates;
+    uint32_t htRates[2][3];
+    uint16_t maxMpduLen;
+    uint16_t maxTxOp;
+};
+static_assert(sizeof(TlcConfigCmdV6) == 44);
 
 // Packed wire structs matching upstream Linux fw/api/{phy-ctxt.h,mac-cfg.h,mac.h,datapath.h}.
 struct __attribute__((packed)) FwChannelInfo {
@@ -410,6 +452,10 @@ static_assert(sizeof(SecKeyCmd) == 80);
 // Convert WhateverAir ChannelSpec to Intel MLD FwChannelInfo (band, width, ctrl_pos).
 bool encodeChannelInfo(ChannelSpec spec, FwChannelInfo &out);
 
+// Populate TLC_MNG_CONFIG_CMD v6 for a station/peer LinkPhy on the given STA mask and PHY ID.
+bool buildTlcConfig(uint32_t staMask, uint32_t phyId, ChannelSpec fallbackCh, const LinkPhy &phy,
+                    uint16_t maxMpduLen, TlcConfigCmdV6 &out);
+
 // Manages BE200 MLD station control contexts (persistent MAC 0, PHY 0, LINK 0, AP STA 0, CCMP keys).
 class MldController {
     Pci &pci;
@@ -432,8 +478,9 @@ class MldController {
 
     bool sendMac(CtxtAction action, bool isAssoc, uint16_t aid, bool heEnabled, uint16_t &seq);
     bool sendPhy(CtxtAction action, ChannelSpec ch, uint16_t &seq);
-    bool sendLink(CtxtAction action, bool active, const Wmm *wmm, uint16_t &seq);
+    bool sendLink(CtxtAction action, bool active, uint32_t modifyMask, const Wmm *wmm, uint16_t &seq);
     bool sendSta(const MacAddress &bssid, uint16_t aid, const LinkPhy &phy, uint16_t &seq);
+    bool sendTlc(const LinkPhy &phy, uint16_t &seq);
 
 public:
     MldController(Pci &device, CommandRing &ring) : pci(device), cmd(ring) {}
