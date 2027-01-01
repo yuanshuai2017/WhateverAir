@@ -307,7 +307,7 @@ bool Machine::subscribe(Signal signal) {
              pci.write32(bz::csr::msixHwIntMaskAd, ~bz::csr::msixHwInitMask);
     } else {
         ok = bz::writeUmacPrph(pci, bz::csr::uregChick, bz::csr::uregChickMsiEnable) &&
-             pci.write32(bz::csr::intMask, bz::csr::intInitMask);
+             pci.write32(bz::csr::intMask, bz::csr::intInitMaskBz);
     }
     if (!ok) {
         io->interruptGate().close();
@@ -348,7 +348,7 @@ void Machine::handleRx(const bz::RxMessage &msg) {
         const bool irqEnableOk = useMsix
             ? (pci.write32(bz::csr::msixFhIntMaskAd, ~bz::csr::msixFhInitMask) &&
                pci.write32(bz::csr::msixHwIntMaskAd, ~bz::csr::msixHwInitMask))
-            : pci.write32(bz::csr::intMask, bz::csr::intInitMask);
+            : pci.write32(bz::csr::intMask, bz::csr::intInitMaskBz);
         if (!irqEnableOk) {
             faulted = true;
             return;
@@ -651,12 +651,12 @@ bool Machine::poll(uint64_t now) {
         const uint32_t aliveBit = useMsix ? bz::csr::msixHwAliveBit : bz::csr::intBitAlive;
         const uint32_t errMask = useMsix
             ? (bz::csr::msixHwSwErrBzBit | bz::csr::msixHwErrBit | bz::csr::msixHwTopFatalBit)
-            : (bz::csr::intBitSwErr | bz::csr::intBitHwErr);
+            : (bz::csr::intBitSwErrBz | bz::csr::intBitHwErr);
         if (!pci.read32(causeReg, status)) {
             faulted = true;
             return false;
         }
-        lastCsrInt = status;
+        if (status) lastCsrInt |= status;
         if (status & errMask) {
             pci.write32(causeReg, status);
             captureFwError();
@@ -680,8 +680,8 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
-            if (!ready && fh) lastFhInt = fh;
-            if (!ready && hw) lastCsrInt = hw;
+            if (!ready && fh) lastFhInt |= fh;
+            if (!ready && hw) lastCsrInt |= hw;
             if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
             if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
             if ((hw & (bz::csr::msixHwSwErrBzBit | bz::csr::msixHwErrBit |
@@ -697,9 +697,11 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
-            if (!ready && bits) lastCsrInt = bits;
+            if (!ready && bits) lastCsrInt |= bits;
             if (bits) pci.write32(bz::csr::intStatus, bits);
-            if (bits & (bz::csr::intBitSwErr | bz::csr::intBitHwErr)) {
+            // Verified against Linux iwl-csr.h:637 & live BE200 silicon: BZ SW_ERR is BIT(5),
+            // while pre-BZ BIT(25) fires harmlessly during boot and must not abort polling.
+            if (bits & (bz::csr::intBitSwErrBz | bz::csr::intBitHwErr)) {
                 captureFwError();
                 faulted = true;
                 return false;
@@ -707,7 +709,7 @@ bool Machine::poll(uint64_t now) {
             if (bits & (bz::csr::intBitFhRx | bz::csr::intBitSwRx)) {
                 // Verified against Linux pcie/rx.c:2165-2168: clear FH RX interrupt status bits.
                 uint32_t fh = 0;
-                if (pci.read32(bz::csr::fhIntStatus, fh) && !ready && fh) lastFhInt = fh;
+                if (pci.read32(bz::csr::fhIntStatus, fh) && !ready && fh) lastFhInt |= fh;
                 pci.write32(bz::csr::fhIntStatus, bz::csr::fhIntRxMask);
             }
         }

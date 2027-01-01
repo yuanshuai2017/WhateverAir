@@ -150,6 +150,7 @@ public:
     }
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
+    void raisePreBzBit25() { regs[csr::intStatus / 4] |= csr::intBitSwErr; }
     uint32_t reg(uint32_t offset) const { return regs[offset / 4]; }
     void setSram32(uint32_t addr, uint32_t val) {
         for (auto &w : sramWords) {
@@ -495,7 +496,8 @@ public:
                         setSram32(0x00254ae0u + i * 4u, umac[i]);
                         setSram32(0x002f74a0u + i * 4u, lmac[i]);
                     }
-                    regs[csr::intStatus / 4] |= csr::intBitSwErr;
+                    // Verified on live BE200 (BZ) + Linux iwl-csr.h:637: SW_ERR is BIT(5), not BIT(25).
+                    regs[csr::intStatus / 4] |= csr::intBitSwErrBz;
                     cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
                     continue;
                 }
@@ -792,7 +794,7 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
         assert(machine.session.update(now));
     }
     assert(pci.pnvmKicked && pci.initExtSeen && pci.phyCfgSeen && machine.initCompleteObserved());
-    assert(pci.reg(csr::intMask) == csr::intInitMask && "Post-ALIVE must re-enable full CSR_INT_MASK");
+    assert(pci.reg(csr::intMask) == csr::intInitMaskBz && "Post-ALIVE must enable BZ CSR_INT_MASK");
     assert(pci.fhIntCleared && "MSI RX handler must clear CSR_FH_INT_STATUS");
     assert(pci.mccUpdateSeen && pci.txAntSeen && pci.socCfgSeen && pci.rfhQueueSeen &&
            pci.scanCfgSeen && pci.powerTableSeen && machine.isReady());
@@ -1039,6 +1041,13 @@ void testFwAssertCapture() {
     now += 1000;
     assert(machine.session.update(now));
 
+    // Reproduce live BE200 silicon behavior: pre-BZ BIT(25) (0x02000000) fires at WaitAliveNtfy
+    // before ALIVE_NTFY arrives with no firmware error; BZ MUST NOT treat BIT(25) as SW_ERR!
+    pci.raisePreBzBit25();
+    now += 1000;
+    assert(machine.session.update(now));
+    assert(!machine.isFaulted() && machine.bootStage() == BootPhase::WaitAliveNtfy);
+
     AliveNtfV8 alive{};
     alive.v6.status = aliveStatusOk;
     alive.v6.lmacData[0].ucodeMajor = 110;
@@ -1057,10 +1066,12 @@ void testFwAssertCapture() {
             break;
         }
     }
-    assert(faultStopped && "SW_ERR during PHY_CONFIGURATION_CMD must fault immediately");
+    assert(faultStopped && "SW_ERR_BZ (BIT 5) during PHY_CONFIGURATION_CMD must fault immediately");
     assert(machine.isFaulted() && !machine.isReady());
     assert(machine.bootStage() == BootPhase::WaitPhyCfgRsp);
-    assert((machine.lastCsrIntValue() & csr::intBitSwErr) != 0);
+    assert((machine.lastCsrIntValue() & csr::intBitSwErrBz) != 0);
+    assert((machine.lastCsrIntValue() & csr::intBitSwErr) != 0 &&
+           "Boot CSR_INT trace must OR-accumulate all observed interrupt bits");
     const auto &fw = machine.fwError();
     assert(fw.umacErrValid == 1u && fw.umacErrId == 0x20000066u &&
            fw.umacBlink1 == 0x00c01122u && fw.umacBlink2 == 0x00c03344u &&

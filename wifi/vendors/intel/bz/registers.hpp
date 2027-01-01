@@ -51,11 +51,13 @@ constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
 // Interrupt masks verified against Linux iwl-csr.h (CSR_INI_SET_MASK & msix_{fh,hw}_int_causes).
 constexpr uint32_t intBitAlive = 1u << 0;
 constexpr uint32_t intBitSwRx = 1u << 3;
+constexpr uint32_t intBitSwErrBz = 1u << 5; // BZ hardware moved SW_ERR from BIT(25) to BIT(5)
 constexpr uint32_t intBitSwErr = 1u << 25;
 constexpr uint32_t intBitHwErr = 1u << 29;
 constexpr uint32_t intBitFhRx = 1u << 31;
 constexpr uint32_t intFwLoadMask = intBitAlive | intBitFhRx;
 constexpr uint32_t intInitMask = 0xba0000cfu;
+constexpr uint32_t intInitMaskBz = (intInitMask & ~intBitSwErr) | intBitSwErrBz;
 constexpr uint32_t fhIntRxMask = 0x40030000u;
 constexpr uint32_t msixFhErrBit = 1u << 21;
 constexpr uint32_t msixHwAliveBit = 1u << 0;
