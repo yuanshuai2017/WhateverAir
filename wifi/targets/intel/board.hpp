@@ -8,7 +8,7 @@ namespace wa::intel::be200 {
 
 // Fixed-width BE200 hardware diagnostic snapshot published as WABE200.
 struct HardwareTrace {
-    uint32_t version = 3;
+    uint32_t version = 4;
     uint32_t error = 0;
     uint32_t hwRev = 0;
     uint32_t hwRfId = 0;
@@ -35,9 +35,23 @@ struct HardwareTrace {
     uint32_t lastCmdStatus = 0;
     uint32_t fhInt = 0;
     uint32_t funcScratch = 0;
+    uint32_t skuId0 = 0;
+    uint32_t umacErrValid = 0;
+    uint32_t umacErrId = 0;
+    uint32_t umacBlink1 = 0;
+    uint32_t umacBlink2 = 0;
+    uint32_t umacData1 = 0;
+    uint32_t umacData2 = 0;
+    uint32_t umacData3 = 0;
+    uint32_t lmacErrValid = 0;
+    uint32_t lmacErrId = 0;
+    uint32_t lmacHwStatus0 = 0;
+    uint32_t lmacBlink2 = 0;
+    uint32_t lmacData1 = 0;
+    uint32_t lmacData2 = 0;
     uint32_t generation = 0;
 };
-static_assert(sizeof(HardwareTrace) == 28 * 4);
+static_assert(sizeof(HardwareTrace) == 42 * 4);
 
 class Board {
     Pci &pci;

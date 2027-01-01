@@ -51,12 +51,17 @@ constexpr uint32_t msixIvarAdReg = msixBase + 0x890;
 // Interrupt masks verified against Linux iwl-csr.h (CSR_INI_SET_MASK & msix_{fh,hw}_int_causes).
 constexpr uint32_t intBitAlive = 1u << 0;
 constexpr uint32_t intBitSwRx = 1u << 3;
+constexpr uint32_t intBitSwErr = 1u << 25;
+constexpr uint32_t intBitHwErr = 1u << 29;
 constexpr uint32_t intBitFhRx = 1u << 31;
 constexpr uint32_t intFwLoadMask = intBitAlive | intBitFhRx;
 constexpr uint32_t intInitMask = 0xba0000cfu;
 constexpr uint32_t fhIntRxMask = 0x40030000u;
+constexpr uint32_t msixFhErrBit = 1u << 21;
 constexpr uint32_t msixHwAliveBit = 1u << 0;
+constexpr uint32_t msixHwTopFatalBit = 1u << 3;
 constexpr uint32_t msixHwSwErrBzBit = 1u << 5;
+constexpr uint32_t msixHwErrBit = 1u << 29;
 constexpr uint32_t msixFhInitMask = 0x002b0001u;
 constexpr uint32_t msixHwInitMask = 0x6c0001efu;
 constexpr uint32_t msixNonAutoClearWord = 0x80808080u;
@@ -78,12 +83,15 @@ constexpr uint32_t doorbellPnvmBit = 1u << 20;
 
 // HBUS registers from iwl-csr.h (HBUS_BASE = 0x400).
 constexpr uint32_t hbusBase = 0x400u;
+constexpr uint32_t hbusTargMemRaddr = hbusBase + 0x00cu;
+constexpr uint32_t hbusTargMemRdat = hbusBase + 0x01cu;
 constexpr uint32_t hbusTargPrphWaddr = hbusBase + 0x044u;
 constexpr uint32_t hbusTargPrphRaddr = hbusBase + 0x048u;
 constexpr uint32_t hbusTargPrphWdat = hbusBase + 0x04cu;
 constexpr uint32_t hbusTargPrphRdat = hbusBase + 0x050u;
 constexpr uint32_t hbusTargWrptr = hbusBase + 0x060u;
 constexpr uint32_t hbusWrptrQueueShift = 16u;
+constexpr uint32_t fwAddrCacheControl = 0xc0000000u;
 
 constexpr uint32_t hbusWrptrTx(uint32_t queueId, uint32_t writePtr) {
     return (writePtr & 0xffffu) | (queueId << hbusWrptrQueueShift);

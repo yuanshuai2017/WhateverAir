@@ -41,7 +41,9 @@ PNVM_FILE = "intel/iwlwifi/iwlwifi-gl-c0-fm-c0.pnvm"
 BE200_FIELDS = (
     "version error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
     "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive csrInt gpCntrl "
-    "useMsix bootPhase lastRxCmd lastCmdStatus fhInt funcScratch generation"
+    "useMsix bootPhase lastRxCmd lastCmdStatus fhInt funcScratch skuId0 "
+    "umacErrValid umacErrId umacBlink1 umacBlink2 umacData1 umacData2 umacData3 "
+    "lmacErrValid lmacErrId lmacHwStatus0 lmacBlink2 lmacData1 lmacData2 generation"
 ).split()
 
 
@@ -49,9 +51,11 @@ def radio_fields():
     return (
         "WABE200",
         BE200_FIELDS,
-        "error hwRev hwRfId useMsix bootPhase aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
-        "cmdPending rxReadIdx lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch",
-        3,
+        "error hwRev hwRfId skuId0 useMsix bootPhase aliveIrq alive pnvmReady pnvmStatus initComplete "
+        "ready faulted cmdPending rxReadIdx lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch "
+        "umacErrValid umacErrId umacBlink1 umacBlink2 umacData1 umacData2 umacData3 "
+        "lmacErrValid lmacErrId lmacHwStatus0 lmacBlink2 lmacData1 lmacData2",
+        4,
     )
 
 

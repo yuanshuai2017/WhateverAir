@@ -71,6 +71,9 @@ class SimBe200TransportPci final : public wa::Pci {
     bool isOpen = false;
     bool isMapped = false;
     uint16_t cmdReg = 0;
+    uint32_t sramReadAddr = 0;
+    struct SramWord { uint32_t addr; uint32_t value; };
+    std::vector<SramWord> sramWords;
 
 public:
     uint32_t lastPrphWaddr = 0;
@@ -80,6 +83,13 @@ public:
     unsigned txDoorbells = 0;
     unsigned rxDoorbells = 0;
     bool pnvmDoorbellRang = false;
+
+    void setSram32(uint32_t addr, uint32_t val) {
+        for (auto &w : sramWords) {
+            if (w.addr == addr) { w.value = val; return; }
+        }
+        sramWords.push_back({addr, val});
+    }
 
     SimBe200TransportPci() {
         regs[csr::hwRev / 4] = (uint32_t(csr::macTypeGl) << 4) | 0x2u;
@@ -104,6 +114,15 @@ public:
 
     bool read32(uint32_t offset, uint32_t &value) override {
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
+        if (offset == csr::hbusTargMemRdat) {
+            if ((regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) return false;
+            value = 0;
+            for (const auto &w : sramWords) {
+                if (w.addr == sramReadAddr) { value = w.value; break; }
+            }
+            sramReadAddr += 4u;
+            return true;
+        }
         value = regs[offset / 4];
         return true;
     }
@@ -112,9 +131,13 @@ public:
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
         if (offset == csr::gpCntrl) {
             if (value & csr::gpSwReset) value &= ~(csr::gpSwReset | csr::gpMacStatus | csr::gpBzMacAccessReq | csr::gpMacInit);
-            else if ((value & (csr::gpBzMacAccessReq | csr::gpMacInit)) == (csr::gpBzMacAccessReq | csr::gpMacInit))
+            else if (value & csr::gpBzMacAccessReq)
                 value |= csr::gpMacStatus;
+            else
+                value &= ~csr::gpMacStatus;
             value |= csr::gpHwRfKillSw;
+        } else if (offset == csr::hbusTargMemRaddr) {
+            sramReadAddr = value;
         } else if (offset == csr::hbusTargPrphWaddr) {
             lastPrphWaddr = value;
         } else if (offset == csr::hbusTargPrphWdat) {
@@ -234,7 +257,10 @@ void testFullPhase1Pipeline() {
     AliveNtfV8 alive{};
     alive.v6.status = aliveStatusOk;
     alive.v6.lmacData[0].ucodeMajor = 110;
+    alive.v6.lmacData[0].dbgPtrs.errorEventTablePtr = 0x802f74a0u;
+    alive.v6.lmacData[1].dbgPtrs.errorEventTablePtr = 0x003040a0u;
     alive.v6.umacData.umacMajor = 110;
+    alive.v6.umacData.errorInfoAddr = 0xc0254ae0u;
     alive.v6.skuId[0] = 0x00051120u;
     hwInjectRxPacket(dma, ci, scratch, rxRing.size(), hwUsed, hwFree,
                      cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
@@ -245,6 +271,24 @@ void testFullPhase1Pipeline() {
     assert(rxLog.size() == 1);
     assert(rxLog[0].notification && rxLog[0].groupId == cmdGroupLegacy && rxLog[0].cmd == cmdAliveNtfy);
     assert(boot.completeAlive(rxLog[0].payload.data(), uint32_t(rxLog[0].payload.size())) == BootStatus::Ok);
+    assert(boot.info().aliveInfo.umacErrAddr == 0x00254ae0u);
+    assert(boot.info().aliveInfo.lmac1ErrAddr == 0x002f74a0u);
+    assert(boot.info().aliveInfo.lmac2ErrAddr == 0x003040a0u);
+
+    // Verify HBUS SRAM auto-incrementing readout matches Linux iwl_trans_pcie_read_mem.
+    pci.setSram32(0x00254ae0u, 0x00000001u);
+    pci.setSram32(0x00254ae4u, 0x0010070du);
+    pci.setSram32(0x00254ae8u, 0xdead0001u);
+    pci.setSram32(0x00254aecu, 0xdead0002u);
+    uint32_t sramBuf[4]{};
+    assert(readSram32(pci, 0x00254ae0u, sramBuf, 4));
+    assert(sramBuf[0] == 1u && sramBuf[1] == 0x0010070du &&
+           sramBuf[2] == 0xdead0001u && sramBuf[3] == 0xdead0002u);
+    // Reject invalid/unaligned/zero SRAM read arguments cleanly.
+    assert(!readSram32(pci, 0, sramBuf, 4));
+    assert(!readSram32(pci, 0x00254ae2u, sramBuf, 4));
+    assert(!readSram32(pci, 0x00254ae0u, nullptr, 4));
+    assert(!readSram32(pci, 0x00254ae0u, sramBuf, 0));
 
     // 2. Stage and kick fragmented 2-chunk PNVM (matching c110 IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG),
     //    verify PrphScratch.pnvmCfg points to PrphScratchMemDescAddrArray + UMAC PRPH doorbell.

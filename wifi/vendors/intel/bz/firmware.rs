@@ -17,6 +17,8 @@ pub const PNVM_DEPRECATED_SEPARATOR: u32 = 0xdddd_eeee;
 pub const RF_TYPE_FM: u16 = 0x0112;
 /// `IWL_PNVM_REDUCED_CAP_BIT` in `sku_id[0]`.
 pub const PNVM_REDUCED_CAP_BIT: u32 = 1 << 25;
+/// `FW_ADDR_CACHE_CONTROL` MSB mask stripped from SRAM error-table pointers (`fw/img.h:127`).
+pub const FW_ADDR_CACHE_CONTROL: u32 = 0xc000_0000;
 
 /// Context Info v2 DRAM map limits (`IWL_MAX_DRAM_ENTRY = 64` in `fw/api/ctxt-info.h`).
 pub const MAX_LMAC_SECTIONS: usize = 64;
@@ -38,6 +40,8 @@ const TLV_PAGING: u32 = 32;
 const TLV_FW_VERSION: u32 = 36;
 const TLV_CMD_VERSIONS: u32 = 48;
 const TLV_IML: u32 = 52;
+const TLV_UMAC_DEBUG_ADDRS: u32 = 54;
+const TLV_LMAC_DEBUG_ADDRS: u32 = 55;
 const TLV_HW_TYPE: u32 = 58;
 const TLV_PNVM_VERSION: u32 = 62;
 const TLV_PNVM_SKU: u32 = 64;
@@ -93,6 +97,8 @@ pub struct Image<'a> {
     phy_config: u32,
     calib_flow_trigger: u32,
     calib_event_trigger: u32,
+    umac_err_addr: u32,
+    lmac_err_addr: u32,
     paging_mem_size: u32,
     hw_type: Option<HardwareType>,
     num_stations: u32,
@@ -177,6 +183,8 @@ impl<'a> Image<'a> {
             phy_config: 0,
             calib_flow_trigger: 0,
             calib_event_trigger: 0,
+            umac_err_addr: 0,
+            lmac_err_addr: 0,
             paging_mem_size: 0,
             hw_type: None,
             num_stations: 0,
@@ -312,6 +320,18 @@ impl<'a> Image<'a> {
                     }
                     image.iml = payload;
                 }
+                TLV_UMAC_DEBUG_ADDRS => {
+                    if payload.len() < 8 {
+                        return Err(Error::TlvLength);
+                    }
+                    image.umac_err_addr = le32(payload, 0)? & !FW_ADDR_CACHE_CONTROL;
+                }
+                TLV_LMAC_DEBUG_ADDRS => {
+                    if payload.len() < 32 {
+                        return Err(Error::TlvLength);
+                    }
+                    image.lmac_err_addr = le32(payload, 0)? & !FW_ADDR_CACHE_CONTROL;
+                }
                 TLV_HW_TYPE => {
                     if payload.len() < 4 {
                         return Err(Error::TlvLength);
@@ -385,6 +405,14 @@ impl<'a> Image<'a> {
 
     pub fn calib_event_trigger(&self) -> u32 {
         self.calib_event_trigger
+    }
+
+    pub fn umac_err_addr(&self) -> u32 {
+        self.umac_err_addr
+    }
+
+    pub fn lmac_err_addr(&self) -> u32 {
+        self.lmac_err_addr
     }
 
     pub fn embedded_pnvm(&self) -> Option<&'a [u8]> {
@@ -570,6 +598,8 @@ pub struct UcodeMeta<'a> {
     pub phy_config: u32,
     pub calib_flow_trigger: u32,
     pub calib_event_trigger: u32,
+    pub umac_err_addr: u32,
+    pub lmac_err_addr: u32,
     pub iml: &'a [u8],
     pub embedded_pnvm: &'a [u8],
     pub fragmented_pnvm: bool,
@@ -593,6 +623,8 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
     let mut phy_config = 0u32;
     let mut calib_flow_trigger = 0u32;
     let mut calib_event_trigger = 0u32;
+    let mut umac_err_addr = 0u32;
+    let mut lmac_err_addr = 0u32;
     let mut iml: &'a [u8] = &[];
     let mut embedded_pnvm: &'a [u8] = &[];
     let mut fragmented_pnvm = false;
@@ -687,6 +719,18 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
                 }
                 iml = payload;
             }
+            TLV_UMAC_DEBUG_ADDRS => {
+                if payload.len() < 8 {
+                    return Err(Error::TlvLength);
+                }
+                umac_err_addr = le32(payload, 0)? & !FW_ADDR_CACHE_CONTROL;
+            }
+            TLV_LMAC_DEBUG_ADDRS => {
+                if payload.len() < 32 {
+                    return Err(Error::TlvLength);
+                }
+                lmac_err_addr = le32(payload, 0)? & !FW_ADDR_CACHE_CONTROL;
+            }
             TLV_PNVM_DATA => {
                 if !payload.is_empty() {
                     embedded_pnvm = payload;
@@ -717,6 +761,8 @@ pub fn visit_ucode<'a, S: SectionSink<'a>>(
         phy_config,
         calib_flow_trigger,
         calib_event_trigger,
+        umac_err_addr,
+        lmac_err_addr,
         iml,
         embedded_pnvm,
         fragmented_pnvm,

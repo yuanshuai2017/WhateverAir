@@ -45,6 +45,8 @@ struct BootImages {
     const uint8_t *embeddedPnvm = nullptr;
     uint32_t embeddedPnvmLen = 0;
     bool fragmentedPnvm = true;
+    uint32_t umacErrAddr = 0;
+    uint32_t lmacErrAddr = 0;
 };
 
 struct RingAddrs {

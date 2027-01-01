@@ -71,33 +71,38 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
         }
     } else {
         const auto err = m.bootState().info().lastError;
+        if (kicked && err == bz::BootStatus::Ok) {
+            // Capture UMAC/LMAC SRAM assert tables before Boot::stop() issues BZ SW reset.
+            m.captureFwError();
+        }
+        const bool fwAssert = m.fwError().umacErrValid != 0 || m.fwError().lmacErrValid != 0;
         if (err != bz::BootStatus::Ok) {
             where = "boot";
             detail = bootReason(err);
         } else if (!m.aliveIrqObserved()) {
             where = "alive-irq";
-            detail = "timeout";
+            detail = fwAssert ? "fw-assert" : "timeout";
         } else if (!m.bootState().info().alive) {
             where = "alive-ntfy";
-            detail = "timeout";
+            detail = fwAssert ? "fw-assert" : "timeout";
         } else if (!m.pnvmState().isReady()) {
             where = "pnvm";
-            detail = m.pnvmState().status() ? "pnvm-status" : "pnvm-timeout";
+            detail = fwAssert ? "fw-assert" : (m.pnvmState().status() ? "pnvm-status" : "pnvm-timeout");
         } else if (m.bootStage() == BootPhase::WaitInitExtRsp) {
             where = "init-ext-cfg";
-            detail = m.isFaulted() ? "failed" : "timeout";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "failed" : "timeout");
         } else if (m.bootStage() == BootPhase::WaitPhyCfgRsp) {
             where = "phy-cfg";
-            detail = m.isFaulted() ? "failed" : "timeout";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "failed" : "timeout");
         } else if (!m.initCompleteObserved()) {
             where = "init-complete";
-            detail = m.isFaulted() ? "failed" : "timeout";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "failed" : "timeout");
         } else if (!m.fwConfigSentObserved()) {
             where = "fw-config";
-            detail = m.isFaulted() ? "failed" : "timeout";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "failed" : "timeout");
         } else {
             where = "mld";
-            detail = m.isFaulted() ? "mac-open-failed" : "mac-open-timeout";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "mac-open-failed" : "mac-open-timeout");
         }
     }
     stop(radio, Cause::Hardware);
@@ -171,6 +176,21 @@ void Board::snapshot(const Machine &m) {
     s.lastCmdStatus = m.lastCmdStatusValue();
     s.fhInt = m.lastFhIntValue();
     s.funcScratch = m.lastFuncScratchValue();
+    s.skuId0 = b.aliveInfo.skuId[0];
+    const auto &fw = m.fwError();
+    s.umacErrValid = fw.umacErrValid;
+    s.umacErrId = fw.umacErrId;
+    s.umacBlink1 = fw.umacBlink1;
+    s.umacBlink2 = fw.umacBlink2;
+    s.umacData1 = fw.umacData1;
+    s.umacData2 = fw.umacData2;
+    s.umacData3 = fw.umacData3;
+    s.lmacErrValid = fw.lmacErrValid;
+    s.lmacErrId = fw.lmacErrId;
+    s.lmacHwStatus0 = fw.lmacHwStatus0;
+    s.lmacBlink2 = fw.lmacBlink2;
+    s.lmacData1 = fw.lmacData1;
+    s.lmacData2 = fw.lmacData2;
 }
 
 } // namespace wa::intel::be200

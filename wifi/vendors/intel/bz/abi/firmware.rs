@@ -23,6 +23,8 @@ pub struct BzUcodeTable {
     pub phy_config: u32,
     pub calib_flow_trigger: u32,
     pub calib_event_trigger: u32,
+    pub umac_err_addr: u32,
+    pub lmac_err_addr: u32,
     pub iml: *const u8,
     pub iml_len: u32,
     pub embedded_pnvm: *const u8,
@@ -65,6 +67,8 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
     dst.phy_config = 0;
     dst.calib_flow_trigger = 0;
     dst.calib_event_trigger = 0;
+    dst.umac_err_addr = 0;
+    dst.lmac_err_addr = 0;
     dst.iml = ptr::null();
     dst.iml_len = 0;
     dst.embedded_pnvm = ptr::null();
@@ -116,6 +120,8 @@ pub unsafe extern "C" fn wa_bz_parse_ucode(
             dst.phy_config = meta.phy_config;
             dst.calib_flow_trigger = meta.calib_flow_trigger;
             dst.calib_event_trigger = meta.calib_event_trigger;
+            dst.umac_err_addr = meta.umac_err_addr;
+            dst.lmac_err_addr = meta.lmac_err_addr;
             dst.iml = meta.iml.as_ptr();
             dst.iml_len = meta.iml.len() as u32;
             dst.embedded_pnvm = if meta.embedded_pnvm.is_empty() {

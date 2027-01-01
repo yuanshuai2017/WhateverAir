@@ -224,6 +224,9 @@ struct AliveInfo {
     uint32_t lmacMinor = 0;
     uint32_t umacMajor = 0;
     uint32_t umacMinor = 0;
+    uint32_t lmac1ErrAddr = 0;
+    uint32_t lmac2ErrAddr = 0;
+    uint32_t umacErrAddr = 0;
     uint32_t skuId[3]{};
     uint64_t platformId = 0;
     bool hasPlatformId = false;
@@ -241,6 +244,9 @@ inline bool parseAlive(const uint8_t *bytes, unsigned len, AliveInfo &out) {
     out.lmacMinor = v6.lmacData[0].ucodeMinor;
     out.umacMajor = v6.umacData.umacMajor;
     out.umacMinor = v6.umacData.umacMinor;
+    out.lmac1ErrAddr = v6.lmacData[0].dbgPtrs.errorEventTablePtr & ~0xc0000000u;
+    out.lmac2ErrAddr = v6.lmacData[1].dbgPtrs.errorEventTablePtr & ~0xc0000000u;
+    out.umacErrAddr = v6.umacData.errorInfoAddr & ~0xc0000000u;
     out.skuId[0] = v6.skuId[0];
     out.skuId[1] = v6.skuId[1];
     out.skuId[2] = v6.skuId[2];

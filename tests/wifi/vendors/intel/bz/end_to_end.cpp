@@ -90,6 +90,9 @@ class SimBe200Air final : public Pci {
     uint32_t hwFreeConsumed = 0;
     uint32_t rxRingSize = 64;
     uint64_t nextApPn = 10;
+    uint32_t sramReadAddr = 0;
+    struct SramWord { uint32_t addr; uint32_t value; };
+    std::vector<SramWord> sramWords;
 
     struct SimTxq {
         bool active = false;
@@ -109,6 +112,7 @@ public:
     const uint8_t staMac[6] = {0x02, 0xbe, 0x20, 0x00, 0x00, 0x77};
     bool secureAp = false;
     bool wmmAp = false;
+    bool assertOnPhyCfg = false;
     uint8_t wmmCount = 0;
     bool kickSeen = false;
     bool romStartSeen = false;
@@ -147,6 +151,12 @@ public:
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
     uint32_t reg(uint32_t offset) const { return regs[offset / 4]; }
+    void setSram32(uint32_t addr, uint32_t val) {
+        for (auto &w : sramWords) {
+            if (w.addr == addr) { w.value = val; return; }
+        }
+        sramWords.push_back({addr, val});
+    }
 
     static std::vector<uint8_t> readTfd(SimDma &d, const TfhTfd &tfd) {
         assert(tfd.numTbs >= 1 && tfd.numTbs <= 2 && tfd.tbs[0].len <= 20u);
@@ -179,6 +189,15 @@ public:
 
     bool read32(uint32_t offset, uint32_t &value) override {
         if (!isMapped || (offset & 3) || offset >= sizeof(regs)) return false;
+        if (offset == csr::hbusTargMemRdat) {
+            if ((regs[csr::gpCntrl / 4] & csr::gpMacStatus) == 0) return false;
+            value = 0;
+            for (const auto &w : sramWords) {
+                if (w.addr == sramReadAddr) { value = w.value; break; }
+            }
+            sramReadAddr += 4u;
+            return true;
+        }
         value = regs[offset / 4];
         return true;
     }
@@ -351,6 +370,8 @@ public:
                 }
             }
             value |= csr::gpHwRfKillSw;
+        } else if (offset == csr::hbusTargMemRaddr) {
+            sramReadAddr = value;
         } else if (offset == csr::hbusTargPrphWaddr) {
             lastPrphWaddr = value;
         } else if (offset == csr::hbusTargPrphWdat) {
@@ -443,7 +464,9 @@ public:
             }
 
             uint32_t ok = 0;
-            injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
+            if (!(assertOnPhyCfg && wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::phyConfig)) {
+                injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
+            }
 
             if (wh.groupId == mld_cmd::grpSystem && wh.cmd == mld_cmd::initExtendedCfg) {
                 InitExtendedCfgCmd cfg{};
@@ -458,6 +481,24 @@ public:
                 assert(cfg.phyCfg == 0x00330018u && cfg.flowTrigger == 0x3d353fffu &&
                        cfg.eventTrigger == 0x382252afu);
                 phyCfgSeen = true;
+                if (assertOnPhyCfg) {
+                    // Populate UMAC & LMAC1 SRAM error tables and raise SW_ERR instead of responding.
+                    const uint32_t umac[9] = {
+                        1u, 0x20000066u, 0x00c01122u, 0x00c03344u,
+                        0x00c05566u, 0x00c07788u, 0x11112222u, 0x33334444u, 0x55556666u
+                    };
+                    const uint32_t lmac[9] = {
+                        2u, 0x0000107au, 0x00000ef3u, 0x00000000u,
+                        0x002c280au, 0x002bb0d0u, 0x00000000u, 0xaaaa0001u, 0xbbbb0002u
+                    };
+                    for (uint32_t i = 0; i < 9u; ++i) {
+                        setSram32(0x00254ae0u + i * 4u, umac[i]);
+                        setSram32(0x002f74a0u + i * 4u, lmac[i]);
+                    }
+                    regs[csr::intStatus / 4] |= csr::intBitSwErr;
+                    cmdReadPtr = (cmdReadPtr + 1u) % CommandRing::capacity;
+                    continue;
+                }
                 // Firmware delivers INIT_COMPLETE_NOTIF after PHY_CONFIGURATION_CMD!
                 injectRx(mld_cmd::grpLegacy, mld_cmd::initCompleteNotif, 0, seqRxNotificationBit, nullptr, 0);
             } else if (wh.groupId == mld_cmd::grpLegacy && wh.cmd == mld_cmd::mccUpdate) {
@@ -972,11 +1013,73 @@ void testPersonalCcmpAndWmm() {
     assert(dma.liveCount() == 0);
 }
 
+void testFwAssertCapture() {
+    SimDma dma;
+    SimBe200Air pci(dma);
+    pci.assertOnPhyCfg = true;
+    RadioState radio(makeTestRegion());
+    Control core{};
+    assert(core.apply(Step::Init, 1));
+    Counters counters{};
+    SimHost host;
+    NullAuth auth;
+    Machine machine(pci, dma, radio, core, counters, host, auth);
+    pci.observer = &machine;
+
+    static uint8_t iml[64]{0x11}, lmac0[64]{0x22}, umac0[64]{0x33};
+    static uint8_t p0[16]{0xaa}, p1[32]{0xbb};
+    FirmwareChunk lmac[1] = {{0x00200000, lmac0, sizeof(lmac0)}};
+    FirmwareChunk umac[1] = {{0x00c00000, umac0, sizeof(umac0)}};
+    BootImages imgs{iml, sizeof(iml), lmac, 1, umac, 1, nullptr, 0};
+    PnvmChunks pnvm{p0, sizeof(p0), p1, sizeof(p1)};
+
+    uint64_t now = 3000000ULL;
+    assert(machine.start(imgs, pnvm, 64));
+    pci.raiseAliveIrq();
+    now += 1000;
+    assert(machine.session.update(now));
+
+    AliveNtfV8 alive{};
+    alive.v6.status = aliveStatusOk;
+    alive.v6.lmacData[0].ucodeMajor = 110;
+    alive.v6.lmacData[0].dbgPtrs.errorEventTablePtr = 0x002f74a0u;
+    alive.v6.umacData.umacMajor = 110;
+    alive.v6.umacData.errorInfoAddr = 0x80254ae0u;
+    alive.v6.skuId[0] = 0x00051120u;
+    pci.injectRx(cmdGroupLegacy, cmdAliveNtfy, 0, seqRxNotificationBit,
+                 reinterpret_cast<const uint8_t *>(&alive), sizeof(alive));
+
+    bool faultStopped = false;
+    for (int i = 0; i < 16; ++i) {
+        now += 1000;
+        if (!machine.session.update(now)) {
+            faultStopped = true;
+            break;
+        }
+    }
+    assert(faultStopped && "SW_ERR during PHY_CONFIGURATION_CMD must fault immediately");
+    assert(machine.isFaulted() && !machine.isReady());
+    assert(machine.bootStage() == BootPhase::WaitPhyCfgRsp);
+    assert((machine.lastCsrIntValue() & csr::intBitSwErr) != 0);
+    const auto &fw = machine.fwError();
+    assert(fw.umacErrValid == 1u && fw.umacErrId == 0x20000066u &&
+           fw.umacBlink1 == 0x00c01122u && fw.umacBlink2 == 0x00c03344u &&
+           fw.umacData1 == 0x11112222u && fw.umacData2 == 0x33334444u &&
+           fw.umacData3 == 0x55556666u);
+    assert(fw.lmacErrValid == 2u && fw.lmacErrId == 0x0000107au &&
+           fw.lmacHwStatus0 == 0x00000ef3u && fw.lmacBlink2 == 0x002c280au &&
+           fw.lmacData1 == 0xaaaa0001u && fw.lmacData2 == 0xbbbb0002u);
+
+    assert(machine.shutdown(Cause::Hardware));
+    assert(dma.liveCount() == 0);
+}
+
 } // namespace
 
 int main() {
     testOpenStationLifecycle();
     testPersonalCcmpAndWmm();
-    printf("BE200 end-to-end Open + WPA2-Personal CCMP + WMM Coordinator simulation PASSED\n");
+    testFwAssertCapture();
+    printf("BE200 end-to-end Open + WPA2-Personal CCMP + WMM + FW assert simulation PASSED\n");
     return 0;
 }

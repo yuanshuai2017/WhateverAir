@@ -12,6 +12,39 @@ bool readUmacPrph(Pci &pci, uint32_t offset, uint32_t &value) {
     return pci.write32(csr::hbusTargPrphRaddr, addr) && pci.read32(csr::hbusTargPrphRdat, value);
 }
 
+bool readSram32(Pci &pci, uint32_t addr, uint32_t *out, unsigned dwords) {
+    if (!addr || (addr & 3u) != 0 || !out || !dwords) return false;
+
+    uint32_t gp = 0;
+    if (!pci.read32(csr::gpCntrl, gp)) return false;
+    const bool needGrab = (gp & csr::gpMacStatus) == 0;
+    if (needGrab) {
+        if (!pci.write32(csr::gpCntrl, gp | csr::gpBzMacAccessReq)) return false;
+        bool awake = false;
+        for (unsigned i = 0; i < 15u; ++i) {
+            if (!pci.read32(csr::gpCntrl, gp)) return false;
+            if ((gp & csr::gpMacStatus) != 0) {
+                awake = true;
+                break;
+            }
+            pci.sleepMs(1);
+        }
+        if (!awake) {
+            pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
+            return false;
+        }
+    }
+
+    bool ok = pci.write32(csr::hbusTargMemRaddr, addr);
+    for (unsigned i = 0; ok && i < dwords; ++i) {
+        ok = pci.read32(csr::hbusTargMemRdat, out[i]);
+    }
+    if (needGrab && pci.read32(csr::gpCntrl, gp)) {
+        pci.write32(csr::gpCntrl, gp & ~csr::gpBzMacAccessReq);
+    }
+    return ok;
+}
+
 bool parseRxPacket(const uint8_t *buf, uint32_t maxBytes, RxMessage &out) {
     out = {};
     if (!buf || maxBytes < sizeof(RxPacketHeader)) return false;

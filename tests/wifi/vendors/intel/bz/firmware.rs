@@ -133,6 +133,8 @@ fn main() {
     assert_eq!(img.phy_config(), 0x0033_0018);
     assert_eq!(img.calib_flow_trigger(), 0x3d35_3fff);
     assert_eq!(img.calib_event_trigger(), 0x3822_52af);
+    assert_eq!(img.umac_err_addr(), 0x0025_4ae0);
+    assert_eq!(img.lmac_err_addr(), 0x002f_74a0);
     assert_eq!(img.embedded_pnvm().expect("embedded pnvm").len(), 295_636);
     assert_eq!(img.hw_type(), Some(BE200_HW));
     assert_eq!(img.iml().len(), 13_944);
@@ -193,6 +195,8 @@ fn main() {
     assert_eq!(meta.phy_config, 0x0033_0018);
     assert_eq!(meta.calib_flow_trigger, 0x3d35_3fff);
     assert_eq!(meta.calib_event_trigger, 0x3822_52af);
+    assert_eq!(meta.umac_err_addr, 0x0025_4ae0);
+    assert_eq!(meta.lmac_err_addr, 0x002f_74a0);
     assert_eq!(meta.iml, img.iml());
     assert_eq!(meta.embedded_pnvm, img.embedded_pnvm().unwrap());
     assert!(meta.fragmented_pnvm);

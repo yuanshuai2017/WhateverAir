@@ -35,6 +35,22 @@ struct PnvmChunks {
                     PnvmChunks &out) = nullptr;
 };
 
+struct FwErrorSnapshot {
+    uint32_t umacErrValid = 0;
+    uint32_t umacErrId = 0;
+    uint32_t umacBlink1 = 0;
+    uint32_t umacBlink2 = 0;
+    uint32_t umacData1 = 0;
+    uint32_t umacData2 = 0;
+    uint32_t umacData3 = 0;
+    uint32_t lmacErrValid = 0;
+    uint32_t lmacErrId = 0;
+    uint32_t lmacHwStatus0 = 0;
+    uint32_t lmacBlink2 = 0;
+    uint32_t lmacData1 = 0;
+    uint32_t lmacData2 = 0;
+};
+
 enum class BootPhase : uint8_t {
     Idle = 0,
     WaitAliveIrq,
@@ -102,6 +118,11 @@ class Machine final : private RadioBackend
     uint32_t lastCmdStatus = 0;
     uint32_t lastFhInt = 0;
     uint32_t lastFuncScratch = 0;
+    uint32_t umacErrAddr = 0;
+    uint32_t lmac1ErrAddr = 0;
+    uint32_t lmac2ErrAddr = 0;
+    FwErrorSnapshot fwErr{};
+    bool fwErrCaptured = false;
     BootPhase bootPhase = BootPhase::Idle;
     uint16_t bootCmdSeq = 0;
     bool fragmentedPnvm = true;
@@ -246,6 +267,8 @@ public:
     uint32_t lastCmdStatusValue() const { return lastCmdStatus; }
     uint32_t lastFhIntValue() const { return lastFhInt; }
     uint32_t lastFuncScratchValue() const { return lastFuncScratch; }
+    const FwErrorSnapshot &fwError() const { return fwErr; }
+    void captureFwError();
     uint32_t irqEdges() const { return io ? (io->interrupts() - irqBase) : 0u; }
     uint64_t txQueueDma() const { return txQueue.dmaAddr(); }
     uint32_t totalTxPending() const {

@@ -44,6 +44,11 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     lastCmdStatus = 0;
     lastFhInt = 0;
     lastFuncScratch = 0;
+    umacErrAddr = images.umacErrAddr;
+    lmac1ErrAddr = images.lmacErrAddr;
+    lmac2ErrAddr = 0;
+    fwErr = {};
+    fwErrCaptured = false;
     syncCmdWaiting = false;
     syncCmdDone = false;
 
@@ -335,6 +340,10 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             faulted = true;
             return;
         }
+        const auto &aliveInfo = boot.info().aliveInfo;
+        if (aliveInfo.umacErrAddr) umacErrAddr = aliveInfo.umacErrAddr;
+        if (aliveInfo.lmac1ErrAddr) lmac1ErrAddr = aliveInfo.lmac1ErrAddr;
+        if (aliveInfo.lmac2ErrAddr) lmac2ErrAddr = aliveInfo.lmac2ErrAddr;
         // Verified against Linux pcie/trans-gen2.c:404: enable full interrupt masks once ALIVE succeeds.
         const bool irqEnableOk = useMsix
             ? (pci.write32(bz::csr::msixFhIntMaskAd, ~bz::csr::msixFhInitMask) &&
@@ -587,6 +596,45 @@ bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) 
     return mld.changeStationMac(next, rmSeq, addSeq);
 }
 
+void Machine::captureFwError() {
+    if (fwErrCaptured) return;
+    fwErrCaptured = true;
+
+    // Verified against Linux fw/dump.c & fw/error-dump.h:
+    // UMAC table dwords: [0]=valid, [1]=error_id, [2]=blink1, [3]=blink2, [6..8]=data1..3.
+    if (umacErrAddr) {
+        uint32_t u[9]{};
+        if (bz::readSram32(pci, umacErrAddr, u, 9)) {
+            fwErr.umacErrValid = u[0];
+            fwErr.umacErrId = u[1];
+            fwErr.umacBlink1 = u[2];
+            fwErr.umacBlink2 = u[3];
+            fwErr.umacData1 = u[6];
+            fwErr.umacData2 = u[7];
+            fwErr.umacData3 = u[8];
+        }
+    }
+
+    // LMAC table dwords: [0]=valid, [1]=error_id, [2]=trm_hw_status0, [4]=blink2, [7..8]=data1..2.
+    uint32_t l[9]{};
+    bool lmacRead = lmac1ErrAddr && bz::readSram32(pci, lmac1ErrAddr, l, 9);
+    if ((!lmacRead || l[0] == 0) && lmac2ErrAddr) {
+        uint32_t l2[9]{};
+        if (bz::readSram32(pci, lmac2ErrAddr, l2, 9) && l2[0] != 0) {
+            __builtin_memcpy(l, l2, sizeof(l));
+            lmacRead = true;
+        }
+    }
+    if (lmacRead) {
+        fwErr.lmacErrValid = l[0];
+        fwErr.lmacErrId = l[1];
+        fwErr.lmacHwStatus0 = l[2];
+        fwErr.lmacBlink2 = l[4];
+        fwErr.lmacData1 = l[7];
+        fwErr.lmacData2 = l[8];
+    }
+}
+
 bool Machine::poll(uint64_t now) {
     polledUs = now;
     if (faulted) return false;
@@ -601,11 +649,20 @@ bool Machine::poll(uint64_t now) {
         uint32_t status = 0;
         const uint32_t causeReg = useMsix ? bz::csr::msixHwIntCausesAd : bz::csr::intStatus;
         const uint32_t aliveBit = useMsix ? bz::csr::msixHwAliveBit : bz::csr::intBitAlive;
+        const uint32_t errMask = useMsix
+            ? (bz::csr::msixHwSwErrBzBit | bz::csr::msixHwErrBit | bz::csr::msixHwTopFatalBit)
+            : (bz::csr::intBitSwErr | bz::csr::intBitHwErr);
         if (!pci.read32(causeReg, status)) {
             faulted = true;
             return false;
         }
         lastCsrInt = status;
+        if (status & errMask) {
+            pci.write32(causeReg, status);
+            captureFwError();
+            faulted = true;
+            return false;
+        }
         if ((status & aliveBit) == 0) return !faulted;
         if (!pci.write32(causeReg, status) || !rxRing.restockAll(pci)) {
             faulted = true;
@@ -627,6 +684,13 @@ bool Machine::poll(uint64_t now) {
             if (!ready && hw) lastCsrInt = hw;
             if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
             if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
+            if ((hw & (bz::csr::msixHwSwErrBzBit | bz::csr::msixHwErrBit |
+                       bz::csr::msixHwTopFatalBit)) ||
+                (fh & bz::csr::msixFhErrBit)) {
+                captureFwError();
+                faulted = true;
+                return false;
+            }
         } else {
             uint32_t bits = 0;
             if (!pci.read32(bz::csr::intStatus, bits)) {
@@ -635,6 +699,11 @@ bool Machine::poll(uint64_t now) {
             }
             if (!ready && bits) lastCsrInt = bits;
             if (bits) pci.write32(bz::csr::intStatus, bits);
+            if (bits & (bz::csr::intBitSwErr | bz::csr::intBitHwErr)) {
+                captureFwError();
+                faulted = true;
+                return false;
+            }
             if (bits & (bz::csr::intBitFhRx | bz::csr::intBitSwRx)) {
                 // Verified against Linux pcie/rx.c:2165-2168: clear FH RX interrupt status bits.
                 uint32_t fh = 0;

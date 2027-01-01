@@ -41,6 +41,8 @@ bool loadEmbeddedUcode(ParsedUcodeStorage &storage, bz::BootImages &out) {
     out.embeddedPnvm = storage.raw.embeddedPnvm;
     out.embeddedPnvmLen = storage.raw.embeddedPnvmLen;
     out.fragmentedPnvm = storage.raw.fragmentedPnvm != 0;
+    out.umacErrAddr = storage.raw.umacErrAddr;
+    out.lmacErrAddr = storage.raw.lmacErrAddr;
     return true;
 }
 

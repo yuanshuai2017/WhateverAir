@@ -89,6 +89,8 @@ struct RxMessage {
 // Direct UMAC PRPH access using BZ 24-bit PRPH address mask + umac_prph_offset (0x300000).
 bool writeUmacPrph(Pci &pci, uint32_t offset, uint32_t value);
 bool readUmacPrph(Pci &pci, uint32_t offset, uint32_t &value);
+// Auto-incrementing SRAM dword readout matching Linux iwl_trans_pcie_read_mem (pcie/trans.c:2500).
+bool readSram32(Pci &pci, uint32_t addr, uint32_t *out, unsigned dwords);
 
 // 2-chunk PNVM loader supporting both fragmented (PERIPH_SCRATCH_MEM_DESC_ADDR_ARRAY, c110+)
 // and unfragmented contiguous staging verified against Linux pcie/ctxt-info-v2.c:474-671.

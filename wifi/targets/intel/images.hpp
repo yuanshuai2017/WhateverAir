@@ -18,6 +18,8 @@ struct WaBzUcodeTable {
     uint32_t phyConfig;
     uint32_t calibFlowTrigger;
     uint32_t calibEventTrigger;
+    uint32_t umacErrAddr;
+    uint32_t lmacErrAddr;
     const uint8_t *iml;
     uint32_t imlLen;
     const uint8_t *embeddedPnvm;
