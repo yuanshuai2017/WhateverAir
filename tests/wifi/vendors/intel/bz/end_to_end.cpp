@@ -144,9 +144,9 @@ public:
         regs[csr::hwRev / 4] = (uint32_t(csr::macTypeGl) << 4) | 0x2u;
         regs[csr::hwRfId / 4] = (uint32_t(csr::rfTypeFm) << 12) | 0x2u;
         regs[csr::gpCntrl / 4] = csr::gpHwRfKillSw;
-        regs[csr::macAddr0Otp / 4] = uint32_t(staMac[0]) | (uint32_t(staMac[1]) << 8) |
-                                     (uint32_t(staMac[2]) << 16) | (uint32_t(staMac[3]) << 24);
-        regs[csr::macAddr1Otp / 4] = uint32_t(staMac[4]) | (uint32_t(staMac[5]) << 8);
+        regs[csr::macAddr0Otp / 4] = (uint32_t(staMac[0]) << 24) | (uint32_t(staMac[1]) << 16) |
+                                     (uint32_t(staMac[2]) << 8) | uint32_t(staMac[3]);
+        regs[csr::macAddr1Otp / 4] = (uint32_t(staMac[4]) << 8) | uint32_t(staMac[5]);
     }
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }
@@ -526,7 +526,7 @@ public:
                 assert(soc.flags == 3u && soc.latency == 12000u);
                 socCfgSeen = true;
             } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::rfhQueueConfig) {
-                assert(wh.length == sizeof(RfhQueueConfigCmd));
+                assert(false && "Single-RXQ non-split-RB boot must not send RFH_QUEUE_CONFIG_CMD");
                 rfhQueueSeen = true;
             } else if (wh.groupId == scan_cmd::grpLong && wh.cmd == scan_cmd::scanCfg) {
                 ScanConfigV5 scfg{};
@@ -800,9 +800,10 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
     assert(pci.pnvmKicked && pci.initExtSeen && pci.phyCfgSeen && machine.initCompleteObserved());
     assert(pci.reg(csr::intMask) == csr::intInitMaskBz && "Post-ALIVE must enable BZ CSR_INT_MASK");
     assert(pci.fhIntCleared && "MSI RX handler must clear CSR_FH_INT_STATUS");
-    assert(pci.mccUpdateSeen && pci.txAntSeen && pci.socCfgSeen && pci.rfhQueueSeen &&
+    assert(pci.mccUpdateSeen && pci.txAntSeen && pci.socCfgSeen && !pci.rfhQueueSeen &&
            pci.scanCfgSeen && pci.powerTableSeen && machine.isReady());
     assert(machine.mldState().hasMac() && pci.macAddCount == 1 && pci.macRemoveCount == 0);
+    assert(memcmp(machine.mldState().stationMac().bytes, pci.staMac, 6) == 0);
 }
 
 void testOpenStationLifecycle() {

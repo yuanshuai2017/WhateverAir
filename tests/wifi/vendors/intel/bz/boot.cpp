@@ -103,17 +103,24 @@ public:
         regs[csr::hwRfId / 4] = hwRfIdVal;
         regs[csr::gpCntrl / 4] = csr::gpHwRfKillSw; // RF enabled
         regs[csr::intCoalescing / 4] = 0xaabbcc00u; // upper 24 bits must be preserved
-        // Permanent MAC 02:be:20:00:11:22 in OTP CSR 0x30/0x34.
-        regs[csr::macAddr0Otp / 4] = 0x0020be02u;
-        regs[csr::macAddr1Otp / 4] = 0x00002211u;
+        // Permanent MAC 02:be:20:00:11:22 in OTP CSR 0x30/0x34 (big-endian per Linux iwl_flip_hw_address).
+        regs[csr::macAddr0Otp / 4] = 0x02be2000u;
+        regs[csr::macAddr1Otp / 4] = 0x00001122u;
     }
 
     void useStrapMacOnly() {
         regs[csr::macAddr0Otp / 4] = 0;
         regs[csr::macAddr1Otp / 4] = 0;
         // Strap MAC 02:be:20:00:33:44 lives in 0x38/0x3c (overlaps CSR_GIO_REG!).
-        regs[csr::macAddr0Strap / 4] = 0x0020be02u;
-        regs[csr::macAddr1Strap / 4] = 0x00004433u;
+        regs[csr::macAddr0Strap / 4] = 0x02be2000u;
+        regs[csr::macAddr1Strap / 4] = 0x00003344u;
+    }
+
+    void setMacCsrs(uint32_t otp0, uint32_t otp1, uint32_t strap0, uint32_t strap1) {
+        regs[csr::macAddr0Otp / 4] = otp0;
+        regs[csr::macAddr1Otp / 4] = otp1;
+        regs[csr::macAddr0Strap / 4] = strap0;
+        regs[csr::macAddr1Strap / 4] = strap1;
     }
 
     void syncConfig() {
@@ -371,6 +378,20 @@ void testHappyBootAndAlive() {
         const uint8_t strapMac[6] = {0x02, 0xbe, 0x20, 0x00, 0x33, 0x44};
         assert(memcmp(bootMsix.info().macAddress, strapMac, 6) == 0);
         assert(bootMsix.stop() && dmaMsix.liveCount() == 0);
+    }
+
+    // Verify Linux iwl_flip_hw_address big-endian unpacking when MAC byte 3 is odd (e.g. 84:14:4d:01:22:33)
+    // and ensure stale CSR_GIO_REG (0x3c = 0x2) with strap0 = 0 is never mistaken for a valid STRAP MAC.
+    {
+        SimBe200Pci pciOdd;
+        SimDma dmaOdd;
+        pciOdd.setMacCsrs(0x84144d01u, 0x00002233u, 0x00000000u, csr::gioL0sDisabled);
+        Boot bootOdd(pciOdd, dmaOdd);
+        assert(bootOdd.start(sample.imgs, sample.rings, false) == BootStatus::Ok);
+        assert(bootOdd.info().macValid);
+        const uint8_t oddMac[6] = {0x84, 0x14, 0x4d, 0x01, 0x22, 0x33};
+        assert(memcmp(bootOdd.info().macAddress, oddMac, 6) == 0);
+        assert(bootOdd.stop() && dmaOdd.liveCount() == 0);
     }
 }
 

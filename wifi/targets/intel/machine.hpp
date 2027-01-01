@@ -62,7 +62,6 @@ enum class BootPhase : uint8_t {
     WaitMccRsp,
     WaitTxAntRsp,
     WaitSocCfgRsp,
-    WaitRfhCfgRsp,
     WaitScanCfgRsp,
     WaitPowerRsp,
     WaitMacOpenRsp,

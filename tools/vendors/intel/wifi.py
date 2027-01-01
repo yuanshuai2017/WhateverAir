@@ -52,7 +52,8 @@ def radio_fields():
         "WABE200",
         BE200_FIELDS,
         "error hwRev hwRfId skuId0 useMsix bootPhase aliveIrq alive pnvmReady pnvmStatus initComplete "
-        "ready faulted cmdPending rxReadIdx lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch "
+        "ready faulted irqActive irqEdges cmdPending txPending rxReadIdx associated scanning "
+        "lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch "
         "umacErrValid umacErrId umacBlink1 umacBlink2 umacData1 umacData2 umacData3 "
         "lmacErrValid lmacErrId lmacHwStatus0 lmacBlink2 lmacData1 lmacData2",
         4,

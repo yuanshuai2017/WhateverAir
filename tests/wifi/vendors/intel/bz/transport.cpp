@@ -95,8 +95,8 @@ public:
         regs[csr::hwRev / 4] = (uint32_t(csr::macTypeGl) << 4) | 0x2u;
         regs[csr::hwRfId / 4] = (uint32_t(csr::rfTypeFm) << 12) | 0x2u;
         regs[csr::gpCntrl / 4] = csr::gpHwRfKillSw;
-        regs[csr::macAddr0Otp / 4] = 0x0020be02u;
-        regs[csr::macAddr1Otp / 4] = 0x00004433u;
+        regs[csr::macAddr0Otp / 4] = 0x02be2000u;
+        regs[csr::macAddr1Otp / 4] = 0x00003344u;
     }
 
     bool open() override { if (isOpen) return false; isOpen = true; return true; }

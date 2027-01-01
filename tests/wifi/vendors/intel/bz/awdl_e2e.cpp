@@ -131,9 +131,9 @@ public:
         regs[csr::hwRev / 4] = (uint32_t(csr::macTypeGl) << 4) | 0x2u;
         regs[csr::hwRfId / 4] = (uint32_t(csr::rfTypeFm) << 12) | 0x2u;
         regs[csr::gpCntrl / 4] = csr::gpHwRfKillSw;
-        regs[csr::macAddr0Otp / 4] = uint32_t(staMac[0]) | (uint32_t(staMac[1]) << 8) |
-                                     (uint32_t(staMac[2]) << 16) | (uint32_t(staMac[3]) << 24);
-        regs[csr::macAddr1Otp / 4] = uint32_t(staMac[4]) | (uint32_t(staMac[5]) << 8);
+        regs[csr::macAddr0Otp / 4] = (uint32_t(staMac[0]) << 24) | (uint32_t(staMac[1]) << 16) |
+                                     (uint32_t(staMac[2]) << 8) | uint32_t(staMac[3]);
+        regs[csr::macAddr1Otp / 4] = (uint32_t(staMac[4]) << 8) | uint32_t(staMac[5]);
     }
 
     void raiseAliveIrq() { regs[csr::intStatus / 4] |= csr::intBitAlive; }

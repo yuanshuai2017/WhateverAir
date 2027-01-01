@@ -112,7 +112,7 @@ class Boot {
     bool write64(uint32_t reg, uint64_t value);
     bool prepareCardHw();
     bool activateNic();
-    void readPermanentMac();
+    void readPermanentMac(bool allowStrapFallback, uint32_t strapLow = 0, uint32_t strapHigh = 0);
     void freeTransientImages();
     void freeAllDma();
     BootStatus fail(BootStatus err);

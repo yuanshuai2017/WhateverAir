@@ -183,7 +183,6 @@ bool Machine::awaitingBootRsp() const {
         case BootPhase::WaitMccRsp:
         case BootPhase::WaitTxAntRsp:
         case BootPhase::WaitSocCfgRsp:
-        case BootPhase::WaitRfhCfgRsp:
         case BootPhase::WaitScanCfgRsp:
         case BootPhase::WaitPowerRsp:
         case BootPhase::WaitMacOpenRsp:
@@ -235,17 +234,12 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
         case BootPhase::WaitSocCfgRsp: {
             // Verified against Linux cfg/bz.c:83-90 (iwl_gl_mac_cfg) & fw/init.c:75-97:
             // discrete BE200 sets DISCRETE (BIT 0) | LOW_LATENCY (BIT 1) and xtal_latency = 12000.
+            // Per Linux commit 64f55156f7ad / 1d5e595f384a, skip RFH_QUEUE_CONFIG_CMD when only
+            // single default RX queue 0 (non-split 4 KiB RBs) is configured in ContextInfoV2.
             bz::SocConfigCmd soc{3u, 12000u};
             ok = cmdRing.submit(pci, bz::mld_cmd::grpSystem, bz::mld_cmd::socConfig,
                                 bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&soc),
                                 sizeof(soc), seq);
-            break;
-        }
-        case BootPhase::WaitRfhCfgRsp: {
-            bz::RfhQueueConfigCmd rfh{0, 0, 0, 0};
-            ok = cmdRing.submit(pci, bz::mld_cmd::grpDataPath, bz::mld_cmd::rfhQueueConfig,
-                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&rfh),
-                                sizeof(rfh), seq);
             break;
         }
         case BootPhase::WaitScanCfgRsp: {
@@ -342,6 +336,10 @@ void Machine::handleRx(const bz::RxMessage &msg) {
             faulted = true;
             return;
         }
+        if (boot.info().macValid) {
+            __builtin_memcpy(card.address, boot.info().macAddress, 6);
+            session.initialAddress(boot.info().macAddress);
+        }
         const auto &aliveInfo = boot.info().aliveInfo;
         if (aliveInfo.umacErrAddr) umacErrAddr = aliveInfo.umacErrAddr;
         if (aliveInfo.lmac1ErrAddr) lmac1ErrAddr = aliveInfo.lmac1ErrAddr;
@@ -417,9 +415,6 @@ void Machine::handleRx(const bz::RxMessage &msg) {
                 if (!submitBootStep(BootPhase::WaitSocCfgRsp)) faulted = true;
                 return;
             case BootPhase::WaitSocCfgRsp:
-                if (!submitBootStep(BootPhase::WaitRfhCfgRsp)) faulted = true;
-                return;
-            case BootPhase::WaitRfhCfgRsp:
                 if (!submitBootStep(BootPhase::WaitScanCfgRsp)) faulted = true;
                 return;
             case BootPhase::WaitScanCfgRsp:
@@ -682,8 +677,8 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
-            if (!ready && fh) lastFhInt |= fh;
-            if (!ready && hw) lastCsrInt |= hw;
+            if (fh) lastFhInt |= fh;
+            if (hw) lastCsrInt |= hw;
             if (fh) pci.write32(bz::csr::msixFhIntCausesAd, fh);
             if (hw) pci.write32(bz::csr::msixHwIntCausesAd, hw);
             if ((hw & (bz::csr::msixHwSwErrBzBit | bz::csr::msixHwErrBit |
@@ -699,8 +694,10 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
-            if (!ready && bits) lastCsrInt |= bits;
-            if (bits) pci.write32(bz::csr::intStatus, bits);
+            if (bits) {
+                lastCsrInt |= bits;
+                pci.write32(bz::csr::intStatus, bits);
+            }
             // Verified against Linux iwl-csr.h:637 & live BE200 silicon: BZ SW_ERR is BIT(5),
             // while pre-BZ BIT(25) fires harmlessly during boot and must not abort polling.
             if (bits & (bz::csr::intBitSwErrBz | bz::csr::intBitHwErr)) {
@@ -708,11 +705,14 @@ bool Machine::poll(uint64_t now) {
                 faulted = true;
                 return false;
             }
-            if (bits & (bz::csr::intBitFhRx | bz::csr::intBitSwRx)) {
+            if (bits) {
                 // Verified against Linux pcie/rx.c:2165-2168: clear FH RX interrupt status bits.
                 uint32_t fh = 0;
-                if (pci.read32(bz::csr::fhIntStatus, fh) && !ready && fh) lastFhInt |= fh;
-                pci.write32(bz::csr::fhIntStatus, bz::csr::fhIntRxMask);
+                if (pci.read32(bz::csr::fhIntStatus, fh) && fh) lastFhInt |= fh;
+                if ((bits & (bz::csr::intBitFhRx | bz::csr::intBitSwRx)) ||
+                    (fh & bz::csr::fhIntRxMask)) {
+                    pci.write32(bz::csr::fhIntStatus, bz::csr::fhIntRxMask);
+                }
             }
         }
     }

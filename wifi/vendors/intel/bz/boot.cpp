@@ -14,13 +14,23 @@ bool validUnicastMac(const uint8_t (&mac)[6]) {
     return allZero != 0 && allFf != 0xff;
 }
 
+bool validCsrMacWords(uint32_t low, uint32_t high) {
+    if (low == 0x5a5a5a5au || low == 0xa5a5a5a5u ||
+        high == 0x5a5a5a5au || high == 0xa5a5a5a5u) {
+        return false;
+    }
+    return true;
+}
+
+// Verified against Linux iwl-nvm-parse.c:1299-1312 (iwl_flip_hw_address):
+// CSR_MAC_ADDR0/1 hold the MAC bytes in big-endian order within the two 32-bit registers.
 void unpackMac(uint32_t low, uint32_t high, uint8_t (&out)[6]) {
-    out[0] = uint8_t(low & 0xffu);
-    out[1] = uint8_t((low >> 8) & 0xffu);
-    out[2] = uint8_t((low >> 16) & 0xffu);
-    out[3] = uint8_t((low >> 24) & 0xffu);
-    out[4] = uint8_t(high & 0xffu);
-    out[5] = uint8_t((high >> 8) & 0xffu);
+    out[0] = uint8_t((low >> 24) & 0xffu);
+    out[1] = uint8_t((low >> 16) & 0xffu);
+    out[2] = uint8_t((low >> 8) & 0xffu);
+    out[3] = uint8_t(low & 0xffu);
+    out[4] = uint8_t((high >> 8) & 0xffu);
+    out[5] = uint8_t(high & 0xffu);
 }
 
 bool validChunks(const FirmwareChunk *chunks, unsigned count, bool required) {
@@ -90,20 +100,23 @@ bool Boot::activateNic() {
     return pollBits(csr::gpCntrl, csr::gpMacStatus, 25);
 }
 
-void Boot::readPermanentMac() {
+void Boot::readPermanentMac(bool allowStrapFallback, uint32_t strapLow, uint32_t strapHigh) {
     state.macValid = false;
     uint32_t low = 0, high = 0;
-    if (pci.read32(csr::macAddr0Otp, low) && pci.read32(csr::macAddr1Otp, high)) {
+    if (pci.read32(csr::macAddr0Otp, low) && pci.read32(csr::macAddr1Otp, high) &&
+        validCsrMacWords(low, high)) {
         unpackMac(low, high, state.macAddress);
         if (validUnicastMac(state.macAddress)) {
             state.macValid = true;
             return;
         }
     }
-    if (pci.read32(csr::macAddr0Strap, low) && pci.read32(csr::macAddr1Strap, high)) {
-        unpackMac(low, high, state.macAddress);
+    if (allowStrapFallback && strapLow != 0 && validCsrMacWords(strapLow, strapHigh)) {
+        unpackMac(strapLow, strapHigh, state.macAddress);
         state.macValid = validUnicastMac(state.macAddress);
+        if (state.macValid) return;
     }
+    __builtin_memset(state.macAddress, 0, sizeof(state.macAddress));
 }
 
 void Boot::freeTransientImages() {
@@ -181,8 +194,11 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings, bool us
     if (!pci.read32(csr::gpCntrl, gp)) return fail(BootStatus::IoFailed);
     if ((gp & csr::gpHwRfKillSw) == 0) return fail(BootStatus::RfKill);
 
-    // Read permanent MAC before writing CSR_GIO_REG (0x03c overlaps macAddr1Strap).
-    readPermanentMac();
+    // Capture pre-GIO STRAP CSRs (0x03c overlaps CSR_GIO_REG) before modifying GIO/reset,
+    // then read OTP CSRs (0x030/0x034) once the NIC is awake after activateNic() per iwl-csr.h:61-65.
+    uint32_t strapLow = 0, strapHigh = 0;
+    const bool strapCaptured =
+        pci.read32(csr::macAddr0Strap, strapLow) && pci.read32(csr::macAddr1Strap, strapHigh);
 
     // Verified against Linux pcie/trans-gen2.c:20-57,262-291,555-601 & pcie/trans.c:203-215:
     // BZ pre-kick sequence: SW reset -> prepareCardHw -> APM/GIO L0s disable -> activateNic ->
@@ -204,6 +220,7 @@ BootStatus Boot::start(const BootImages &images, const RingAddrs &rings, bool us
     }
 
     if (!activateNic()) return fail(BootStatus::ActivateTimeout);
+    readPermanentMac(strapCaptured, strapLow, strapHigh);
 
     uint32_t coal = 0;
     if (!pci.read32(csr::intCoalescing, coal) ||
@@ -320,6 +337,8 @@ BootStatus Boot::completeAlive(const uint8_t *payload, unsigned len) {
     }
     state.alive = true;
     state.lastError = BootStatus::Ok;
+    // Per Linux iwl-nvm-parse.c:2170, re-read OTP MAC after ALIVE if unavailable earlier.
+    if (!state.macValid) readPermanentMac(false);
     // Free transient IML and FW image blocks; retain ContextInfoV2/PrphScratch/PrphInfo for PNVM.
     freeTransientImages();
     return BootStatus::Ok;

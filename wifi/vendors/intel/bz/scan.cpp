@@ -19,7 +19,8 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
     auto &req = reqBuf;
     const uint32_t uid = nextUid ? nextUid : 1u;
     req.uid = uid;
-    req.oocPriority = 2u;
+    // Verified against Linux mld/scan.c:307-315,548: regular scans use IWL_SCAN_PRIORITY_EXT_6.
+    req.oocPriority = 6u;
 
     // Populate direct SSIDs (capped at SCAN_PROBE_OPTION_MAX and plan.targets capacity).
     uint32_t ssidMask = 0;
@@ -67,22 +68,24 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
     req.scanParams.generalParams.activeDwell[1] = activeDwell;
     req.scanParams.generalParams.passiveDwell[0] = passiveDwell;
     req.scanParams.generalParams.passiveDwell[1] = passiveDwell;
-    req.scanParams.generalParams.scanPriority = 2u;
+    req.scanParams.generalParams.scanPriority = 6u;
 
     // Single immediate scan iteration.
     req.scanParams.periodicParams.schedule[0].interval = 0;
     req.scanParams.periodicParams.schedule[0].iterCount = 1;
 
-    // Build 24-byte 802.11 Probe Request MAC header.
+    // Build 24-byte 802.11 Probe Request MAC header + 2-byte empty SSID IE (mld/scan.c:401-406).
     auto &preq = req.scanParams.probeParams.preq;
     preq.macHeader.offset = 0;
-    preq.macHeader.len = 24;
+    preq.macHeader.len = 26;
     preq.buf[0] = 0x40; // Probe Request FC0
     preq.buf[1] = 0x00;
     __builtin_memset(preq.buf + 4, 0xff, 6); // DA = broadcast
     const uint8_t *sa = plan.separateAddress() ? plan.probeAddress : localMac.bytes;
     __builtin_memcpy(preq.buf + 10, sa, 6);
     __builtin_memset(preq.buf + 16, 0xff, 6); // BSSID = broadcast
+    preq.buf[24] = 0x00; // WLAN_EID_SSID
+    preq.buf[25] = 0x00; // length 0 (wildcard / firmware-substituted direct SSID)
 
     if (!cmd.submit(pci, scan_cmd::grpLong, scan_cmd::scanReqUmac, mld_cmd::wireVersion,
                     reinterpret_cast<const uint8_t *>(&req), sizeof(req), outSeq)) {

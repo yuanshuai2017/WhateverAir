@@ -325,6 +325,11 @@ void testUmacScannerV18() {
     ScanReqUmacV18 req{};
     memcpy(&req, raw.data() + sizeof(wh), sizeof(req));
     assert(req.uid == scanner.uid());
+    assert(req.oocPriority == 6u && req.scanParams.generalParams.scanPriority == 6u);
+    assert(req.scanParams.probeParams.preq.macHeader.offset == 0 &&
+           req.scanParams.probeParams.preq.macHeader.len == 26u &&
+           req.scanParams.probeParams.preq.buf[24] == 0u &&
+           req.scanParams.probeParams.preq.buf[25] == 0u);
     assert((req.scanParams.generalParams.flags & scan_flags_v2::passAll) != 0);
     assert(req.scanParams.channelParams.count == 3);
     assert(req.scanParams.channelParams.channelConfig[0].channelNum == 1);
