@@ -371,7 +371,8 @@ void testNegativeCases() {
     assert(!pnvm.stageAndKick(pci, boot, dummy, sizeof(dummy), dummy, sizeof(dummy)));
     assert(dma.liveCount() == 0);
 
-    // 2. Non-zero PNVM completion status fails even after valid Boot + Alive + PNVM kick.
+    // 2. Non-zero PNVM completion status (e.g. 0x00050001 from live BE200 with no UEFI reduce-power
+    //    table) succeeds per Linux fw/pnvm.c:23-39 while recording status; truncated/duplicate fail.
     {
         SimBe200TransportPci pci2;
         SimDma dma2;
@@ -391,11 +392,18 @@ void testNegativeCases() {
         assert(boot2.completeAlive(reinterpret_cast<const uint8_t *>(&okAlive), sizeof(okAlive)) == BootStatus::Ok);
         PnvmLoader pnvm2(dma2);
         assert(pnvm2.stageAndKick(pci2, boot2, dummy, sizeof(dummy), dummy, sizeof(dummy)));
-        PnvmInitCompleteNtfy badPnvm{0xdeadbeefu};
-        RxMessage badMsg{cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit, true, true,
-                         reinterpret_cast<const uint8_t *>(&badPnvm), sizeof(badPnvm)};
-        assert(!pnvm2.completeNotification(badMsg));
-        assert(!pnvm2.isReady() && pnvm2.status() == 0xdeadbeefu);
+        uint8_t shortBuf[2]{0, 0};
+        RxMessage truncMsg{cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit, true, true,
+                           shortBuf, sizeof(shortBuf)};
+        assert(!pnvm2.completeNotification(truncMsg));
+        assert(!pnvm2.isReady());
+
+        PnvmInitCompleteNtfy hwPnvm{0x00050001u};
+        RxMessage okMsg{cmdGroupRegNvm, cmdPnvmInitCompleteNtfy, 1, seqRxNotificationBit, true, true,
+                        reinterpret_cast<const uint8_t *>(&hwPnvm), sizeof(hwPnvm)};
+        assert(pnvm2.completeNotification(okMsg));
+        assert(pnvm2.isReady() && pnvm2.status() == 0x00050001u);
+        assert(!pnvm2.completeNotification(okMsg)); // duplicate rejected
         pnvm2.reset();
         assert(boot2.stop());
         rx2.reset();

@@ -101,8 +101,10 @@ bool PnvmLoader::completeNotification(const RxMessage &msg) {
     }
     PnvmInitCompleteNtfy ntfy{};
     __builtin_memcpy(&ntfy, msg.payload, sizeof(ntfy));
+    // Verified against Linux fw/pnvm.c:23-39 (iwl_pnvm_complete_fn) and OpenBSD if_iwx.c:11343-11347:
+    // firmware reports a composite status (e.g. 0x00050001 on BE200 when no UEFI reduce-power
+    // table is supplied); record status for diagnostics without aborting boot.
     lastStatus = ntfy.status;
-    if (ntfy.status != 0) return false;
     ready = true;
     return true;
 }
