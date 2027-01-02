@@ -2,7 +2,7 @@
 
 > 本文档作为主规划与跨会话交接文档：严格区分 **实机已验证** 与 **仅离线通过 / 待开发**，供新会话直接按阶段接力开发。
 >
-> **工作分支**：`feat/intel-be200`（本地基线提交 `bb19fc1`，未推送）  
+> **工作分支**：`feat/intel-be200`（本地基线提交 `1698635`，未推送）  
 > **参考硬件**：Intel BE200 Wi-Fi (`8086:272b`, `hwRev=0x0472`, `hwRfId=0x00112200`, `skuId0=0x00061120`) + Gale Peak2 BT (`8087:0036`, `0x1c`)  
 > **参考上游**：Linux `iwlwifi` (`mld/`) 与 `iwlwifi-gl-c0-fm-c0-c110.ucode`
 
@@ -14,14 +14,15 @@
 
 | 模块 | 状态 | 实机验证边界 |
 | --- | :---: | --- |
-| **Bluetooth (`8087:0036`)** | ✅ 可用（冻结） | `WhateverBT-Intel-macOS26.kext` 完成 2 阶段 SFI/IML/DDC 加载，配合 `BlueToolFixup.kext` 由 `bluetoothd` 接管工作；**现阶段不改动蓝牙 kext** |
+| **Bluetooth (`8087:0036`)** | ✅ 已通过（去 `BlueToolFixup` 独立运行，P4 达成） | 独立 `WhateverBT-Intel-macOS26.kext`（UUID `8BE088E8-A005-3D18-8A07-AB95896C961D`，集成 2 阶段 SFI/IML/DDC 加载器 + 12 条页级 Lilu Tahoe 规则 `0xfff`、零 `IOUSBHostFamily` 钩子、零 RIP 相对改写）在禁用 `BlueToolFixup.kext` 后实机通过：`Stage="ready"`、`bluetoothd_interfaces=[0, 1]`、`PatchAppliedMask=4095 (0xfff)`、`PatchedPages=11`、`RouteConflicts=0`、`PageOverflows=0`，A2DP/HFP/AVRCP 蓝牙耳机、开关蓝牙及 S3 休眠唤醒 `BTDeviceDestroyRestart`（`runs=2` 退出码 `1` 干净拉起）均实机验证稳定 |
 | **Wi-Fi 启动与扫描** | ✅ 已通过 | Context Info v2、分片 PNVM、串行启动 HCMD（含 `BT_CONFIG`、常驻默认 `LINK 0`、`MAC_PM_POWER_TABLE`）、`MCC_CHUB_UPDATE_CMD` LAR 响应、UMAC Scan v18；实机冷启 + 开关 Wi-Fi + 27/27 扫描（62/62 分片、`expired=0`、`scanFailures=0`、`beacons=117`/`probeResponses=100`）全程零断言 |
-| **Wi-Fi 关联与联网（WPA2 / 混合 TKIP 组播 / 5 GHz HE80）** | ✅ 已通过（热点 + 家用路由，P0/P1 达成） | 实机跑通 Auth → Assoc → WPA2 四次握手（含 `WPA/WPA2 (TKIP)` 混合模式单播 CCMP-128 + 软件 TKIP 组播）→ MSI-X 单向量中断（`useMsix=1`）+ 固件自治 TX BA + 8 TID RX BAID + 512 项 RX 环；家用 5 GHz Wi-Fi 6 路由实机协商 **802.11ax HE80 2×2 MCS 11（`txMbps=1200`）**，公网测速达 **下载 786 Mbps / 上传 105–121.5 Mbps**（延迟 14–19.8 ms、抖动 1.11–1.42 ms）；新版 DEBUG UUID `F88E9C10-276D-3817-BB42-AD0879C0D898` 实机冷启动 + Wi-Fi 开关（`off=1, on=1`）+ Private MAC 轮换（`addressCalls=4`）+ 断链重连（`joins=2/2, leaves=1`）达成 **`failures=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`、`scanFailures=0/27`、`rxDiscarded=0`、`drops=0`、`dataFailed=0`、`keyErrors=0`** |
+| **Wi-Fi 关联与联网（WPA2 / 混合 TKIP 组播 / 5 GHz HE80）** | ✅ 已通过（热点 + 家用路由，P0/P1 达成） | 实机跑通 Auth → Assoc → WPA2 四次握手（含 `WPA/WPA2 (TKIP)` 混合模式单播 CCMP-128 + 软件 TKIP 组播）→ MSI-X 单向量中断（`useMsix=1`）+ 固件自治 TX BA + 8 TID RX BAID + 512 项 RX 环；家用 5 GHz Wi-Fi 6 路由实机协商 **802.11ax HE80 2×2 MCS 11（`txMbps=1200`）**，公网测速达 **下载 786 Mbps / 上传 105–121.5 Mbps**（延迟 14–19.8 ms、抖动 1.11–1.42 ms）；DEBUG UUID `F88E9C10-276D-3817-BB42-AD0879C0D898` 与 RELEASE UUID `D17FE79F-905E-3A85-8082-5B6A34905312` 均实机达成零固件断言（`failures=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`、`dataFailed=0`、`keyErrors=0`） |
+| **休眠 / 唤醒（RELEASE `D17FE79F` / `F303F250`）** | ✅ 实机通过（P2 达成） | RELEASE 版实机完整跑通 S3 休眠→唤醒恢复与 LAR MCC 唤醒回放（`F303F250`：`boots=2, country="CN", channel=149, widthMHz=80, streams=2, failures=0, dataFailed=0, umacErrValid=0, lmacErrValid=0`；`D17FE79F`：唤醒 `0.43 s` 就绪 / `2.18 s` IPv4），同时蓝牙 `WhateverBTIntel` 经 `BTDeviceDestroyRestart` 自动拉起恢复耳机连接 |
 
 ### 实机已暴露问题（附当前遥测线索）
 
 1. **家用路由器（`WPA/WPA2 (TKIP)` 混合模式）已实机打通 ✅**
-   - 经路线 B 共享层单播 CCMP-128 + 软件组播 TKIP（[rsn_ie.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/rsn_ie.rs)、[tkip.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/tkip.rs)、[rsn.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/rsn.rs)、[client.cpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/bridge/client.cpp)、[datapath.cpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/vendors/intel/bz/datapath.cpp)）与 Tahoe 前端能力位补齐（[identity.hpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/frontends/apple/tahoe/identity.hpp) 随 `wpa2Personal` 置 `capabilities[0] |= 0x02`，修复 `Apple80211Associate2` `-3903` 拒连），已在实机稳定连上自家 5 GHz Wi-Fi 6 混合路由，测速 786 Mbps 下行 / 105–121.5 Mbps 上行。
+   - 经路线 B 共享层单播 CCMP-128 + 软件组播 TKIP（[rsn_ie.rs](../../wifi/protocols/wifi/rsn_ie.rs)、[tkip.rs](../../wifi/protocols/wifi/tkip.rs)、[rsn.rs](../../wifi/protocols/wifi/rsn.rs)、[client.cpp](../../wifi/bridge/client.cpp)、[datapath.cpp](../../wifi/vendors/intel/bz/datapath.cpp)）与 Tahoe 前端能力位补齐（[identity.hpp](../../wifi/frontends/apple/tahoe/identity.hpp) 随 `wpa2Personal` 置 `capabilities[0] |= 0x02`，修复 `Apple80211Associate2` `-3903` 拒连），已在实机稳定连上自家 5 GHz Wi-Fi 6 混合路由，测速 786 Mbps 下行 / 105–121.5 Mbps 上行。
 
 2. **实机断链与运行期固件断言记录**
    - ✅ **实机已验证修复**：`UMAC 0x20103311` 断链断言已实机验证消除（`leaves=1` 零断言）。
@@ -32,7 +33,10 @@
      4. 处理固件 LAR 异步通知 **`MCC_CHUB_UPDATE_CMD`**（`0x00/0xc9`, v2, 4 B），扫描结束后在 `Machine::progress()` 异步回发 `MCC_UPDATE_CMD` 并按 `mld/mcc.c:267` 在关联态忽略 `MCC_SOURCE_WIFI`；
      5. 修正 `AwdlController` 未关联 `BSS_STA`（`MAC 2`）过滤位为 `ACCEPT_GRP | ACCEPT_BEACON` 且 `wifiGen.heSupport = 0`（匹配 `mld/iface.c:232-275,354-362`）；
      6. `captureFwError()` 扩展读取 UMAC 完整 15-dword 断言表，将 `umacIlink2` / `umacCmdHeader` / `umacNicIsrPref` 纳入 `WABE200` v5（45 dwords）。
-   - 实机复测（DEBUG UUID `F88E9C10-276D-3817-BB42-AD0879C0D898`）：冷启动 + 未关联扫描（27/27、62/62 分片、`expired=0`）+ Wi-Fi 开关（`off=1, on=1`, `stops=1`）+ Private MAC 轮换（`addressCalls=4`）+ 家用路由连网与断链重连（`joins=2/2, leaves=1`）全程 **`failures=0`、`faultBoot=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`**（接下来切 RELEASE 版进入 P2 睡眠/唤醒与长时稳定性验证）。
+   - 实机复测：DEBUG（`F88E9C10-276D-3817-BB42-AD0879C0D898`）与 RELEASE（`D17FE79F-905E-3A85-8082-5B6A34905312`）均在冷启动、扫描、家用 5 GHz HE80 路由连网、Wi-Fi 开关、Private MAC 轮换与休眠/唤醒后达成 **`failures=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`**。
+
+3. **开机早期 5 GHz 选网窗口待观察（低优先级）**
+   - 实机冷启首次观察到开机初始 `"00"` 世界域在 macOS 下发 `SET_COUNTRY_CODE("CN")` 之前禁止 5 GHz 主动加入（`region.permits(44) == false`），同时未关联态 22 信道全量主动扫描（`activeDwell=10 ms, adwellMaxBudget=100 ms`）对 5 GHz 捕获率低于关联态分片扫描；系统切换 `"CN"` 后及休眠唤醒后均正常秒连（`joins=2/2, failures=0`）。
 
 ---
 
@@ -69,13 +73,13 @@
      - 实现 `decodeTxRate()` 解码 BZ v3 `rate_n_flags`（CCK/OFDM/HT/VHT/HE SU 20/40/80/160 MHz、1/2 SS、GI）并在 Station `TX_RESP` / `BA_NOTIF` 回调 `session.measured()` 上报 `TxMeasurement`；`Board::faultResult` 细分 `fw-sw-err`/`fw-hw-err`/`fw-top-fatal`/`fw-fh-err` 且 `Board` 跨自动恢复保留最近一次固件 UMAC/LMAC 断言现场。
 - **验收标准**：实机 `useMsix=1`（或 MSI）下 `irqEdges` 随流量增长，`txRequest=0, txExpired=0, rxBa > 0, rxRefused=0, rxAmpdu > 0`，5 GHz 测速显著提升且无丢包/断言。
 
-### P2 — 电源管理、漫游与日常稳定性
+### P2 — 电源管理、漫游与日常稳定性（✅ 实机验证达成）
 
 - **目标**：满足主力机日常使用标准。
 - **关键任务**：
-  1. 睡眠/唤醒（S3 / DarkWake）完整 teardown、DMA 排空与唤醒重建；
-  2. 开关 Wi-Fi、切网、多 AP 漫游、信号丢失自动重连与国家码切换（`MCC_UPDATE_CMD`）压力验证；
-  3. 长时间高负载稳定性回归（零内存/DMA 泄漏、零 `gate_fault`、零 UMAC/LMAC 断言）。
+  1. ✅ **实机已验证**：睡眠/唤醒（S3 / DarkWake）完整 teardown、DMA 排空与唤醒重建（唤醒至驱动就绪 `0.43 s`、至 IPv4 恢复 `2.18 s`，`failures=0, dataFailed=0, umacErrValid=0`）；
+  2. ✅ **实机已验证（含 2/2 变异全杀）**：对照 Linux `mld/mcc.c:175-199`（`iwl_mld_apply_last_mcc`）解析 `MccUpdateRespV8Header` 持久记录固件确认的 `(mcc, source_id)`，`Board::start()` 唤醒重载时在 `ZZ/GET_CURRENT` 后、`TX_ANT_CONFIGURATION_CMD` 前通过 `BootPhase::WaitMccReplayRsp` 自动回放，且拒绝 `MCC_RESP_INVALID` 覆盖（RELEASE `F303F250` 实机 S3 唤醒 `boots=2, country="CN", ch 149 HE80 2×2, failures=0`）；
+  3. 后续在日常使用中持续观察多轮休眠、多 AP 漫游与低密度环境 `"00"` 世界域 5 GHz 选网优化。
 
 ### P3 — AWDL / AirDrop / Continuity 完整支持
 
@@ -85,11 +89,11 @@
   2. 验证与 Station 同信道/异信道共存，不拖慢主网吞吐；
   3. 实机验证 AirDrop 收发与其他 Apple 设备互发现。
 
-### P4 — 蓝牙去第三方依赖 & 上游合入收尾
+### P4 — 蓝牙去第三方依赖 & 文档/双配置构建收尾（✅ 实机验证达成）
 
 - **关键任务**：
-  1. **Bluetooth**：参考 `bt/vendors/mediatek/patch/` 的页级 witness 补丁机制，评估让 `WhateverBT-Intel-macOS26.kext` 独立完成 Tahoe `bluetoothd` 接管（摆脱对 `BlueToolFixup.kext` 的依赖）；
-  2. **文档与发布质量**：补齐 `docs/ROADMAP.md` 与 `docs/develop/INTEL.md` / `INTEL.zh-CN.md`，执行 `python3 build.py build --vendor intel --config both` 与 `python3 build.py reproduce --vendor intel` 可复现构建校验，清理提交历史准备 PR。
+  1. ✅ **实机已验证**：在 `bt/vendors/intel/patch/` 实现独立 12 规则页级 Lilu 补丁器（7 条基础 USB/芯片/A2DP 规则 + 5 条 BT 5.x Extended LE 规则 `EnableExtendedLeEventMask`、`EnableExtendedScanning`、`EnableExtendedAdvertising`、`EnableEnhancedConnections`、`AlwaysSetExtAdvRandomAddr`，掩码 `0xfff`，覆盖 11 个 4 KB 页），与 `bt/common/patch/` 复用零脏写 APFS 页跟踪和 `0xe9` 路由冲突检测；离线通过宿主 Tahoe 25 二进制 12/12 唯一匹配、ASan/TSan、32/32 变异测试与 335/335 KC+Lilu 符号审计，实机禁用 `BlueToolFixup.kext` 通过 `PatchAppliedMask == 4095 (0xfff)`、`RouteConflicts == 0`、`bluetoothd_interfaces == [0, 1]`、A2DP/HFP/AVRCP 耳机、蓝牙开关与 S3 休眠恢复；
+  2. ✅ **文档与双配置/复现构建已完成**：已更新 `docs/ROADMAP.md`、`docs/develop/BLUETOOTH{,.zh-CN}.md`，新增 `docs/develop/INTEL{,.zh-CN}.md`，并通过并行 `python3 build.py test --vendor intel`（11/11 PASS）、`python3 build.py build --vendor intel --config both` 与 `python3 build.py reproduce --vendor intel`。
 
 ---
 

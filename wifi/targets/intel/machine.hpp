@@ -63,6 +63,7 @@ enum class BootPhase : uint8_t {
     WaitPhyCfgRsp,
     WaitInitComplete,
     WaitMccRsp,
+    WaitMccReplayRsp,
     WaitTxAntRsp,
     WaitBtCfgRsp,
     WaitSocCfgRsp,
@@ -149,6 +150,10 @@ class Machine final : private RadioBackend
     bool pendingMccUpdate = false;
     uint16_t pendingMcc = 0;
     uint8_t pendingMccSource = 0;
+    uint16_t confirmedMcc = 0;
+    uint8_t confirmedMccSource = 0;
+    uint16_t replayMcc = 0;
+    uint8_t replayMccSource = 0;
     bool syncCmdWaiting = false;
     bool syncCmdDone = false;
     uint16_t syncCmdSeq = 0;
@@ -178,6 +183,7 @@ class Machine final : private RadioBackend
     bool isStationTxQueue(const bz::TxQueue *q) const;
     bool awaitingBootRsp() const;
     bool submitBootStep(BootPhase nextPhase);
+    void recordMccResponse(const uint8_t *payload, uint32_t len);
 #ifdef WA_AWDL
     bool installAuxSta(const MacAddress &local);
     bool removeAuxSta();
@@ -304,6 +310,9 @@ public:
 
     bool start(const bz::BootImages &images, const PnvmChunks &pnvmData, uint32_t rxEntries = 64,
                BlockAckPolicy owners = {}, BlockAckPolicy directOwners = {});
+    void setResumeMcc(uint16_t mcc, uint8_t source);
+    uint16_t confirmedMccValue() const { return confirmedMcc; }
+    uint8_t confirmedMccSourceValue() const { return confirmedMccSource; }
     bool waitBootReady(unsigned timeoutMs = 2000);
     bool updateRegion(const Region &next);
     unsigned stationDepth(Ac) const { return bz::TxQueue::capacity; }

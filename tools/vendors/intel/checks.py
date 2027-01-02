@@ -181,5 +181,5 @@ def checks():
                     lambda: check_end_to_end(wifi.flags(False), False)),
         "debug": ("BE200 station + AWDL end-to-end (debug)",
                   lambda: check_end_to_end(wifi.flags(True), True)),
-        "bt": ("BE200 Bluetooth 2-stage SFI/IML/DDC loader and mutations", bt.check),
+        "bt": ("BE200 Bluetooth loader, Tahoe patcher and mutations", bt.check),
     }

@@ -53,6 +53,7 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
     current = new (Placement{memory}) Machine(pci, dma, radio, control, ids, host, auth, &io, useMsix);
     auto &m = *current;
     m.session.restoreStats(summary.station);
+    if (lastMcc != 0u) m.setResumeMcc(lastMcc, lastMccSource);
 
     where = "boot";
     const bool kicked = m.start(images, pnvm, 512, owners, directOwners);
@@ -185,6 +186,10 @@ void Board::snapshot(const Machine &m) {
     s.skuId0 = b.aliveInfo.skuId[0];
     const auto &fw = m.fwError();
     if (fw.umacErrValid || fw.lmacErrValid) lastFaultFwErr = fw;
+    if (m.confirmedMccValue() != 0u) {
+        lastMcc = m.confirmedMccValue();
+        lastMccSource = m.confirmedMccSourceValue();
+    }
     const auto &efw = (fw.umacErrValid || fw.lmacErrValid) ? fw : lastFaultFwErr;
     s.umacErrValid = efw.umacErrValid;
     s.umacErrId = efw.umacErrId;

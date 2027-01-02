@@ -129,6 +129,8 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     pendingMccUpdate = false;
     pendingMcc = 0;
     pendingMccSource = 0;
+    confirmedMcc = 0;
+    confirmedMccSource = 0;
     rxBaMask = 0;
     __builtin_memset(rxBaBaid, 0, sizeof(rxBaBaid));
     __builtin_memset(rxBaNssn, 0, sizeof(rxBaNssn));
@@ -303,11 +305,34 @@ bool Machine::flushStaTxqs(uint32_t staId) {
     return true;
 }
 
+void Machine::setResumeMcc(uint16_t mcc, uint8_t source) {
+    if (mcc != 0u && source != bz::mcc_source::getCurrent) {
+        replayMcc = mcc;
+        replayMccSource = source;
+    } else {
+        replayMcc = 0;
+        replayMccSource = 0;
+    }
+}
+
+void Machine::recordMccResponse(const uint8_t *payload, uint32_t len) {
+    if (!payload || len < sizeof(bz::MccUpdateRespV8Header)) return;
+    bz::MccUpdateRespV8Header rsp{};
+    __builtin_memcpy(&rsp, payload, sizeof(rsp));
+    if ((rsp.status == bz::mcc_status::newProfile ||
+         rsp.status == bz::mcc_status::sameProfile) &&
+        rsp.mcc != 0u && rsp.sourceId != bz::mcc_source::getCurrent) {
+        confirmedMcc = rsp.mcc;
+        confirmedMccSource = rsp.sourceId;
+    }
+}
+
 bool Machine::awaitingBootRsp() const {
     switch (bootPhase) {
         case BootPhase::WaitInitExtRsp:
         case BootPhase::WaitPhyCfgRsp:
         case BootPhase::WaitMccRsp:
+        case BootPhase::WaitMccReplayRsp:
         case BootPhase::WaitTxAntRsp:
         case BootPhase::WaitBtCfgRsp:
         case BootPhase::WaitSocCfgRsp:
@@ -349,6 +374,17 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
             bz::MccUpdateCmd mcc{};
             mcc.mcc = uint16_t((uint16_t('Z') << 8) | uint16_t('Z')); // 0x5a5a
             mcc.sourceId = bz::mcc_source::getCurrent;
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
+                                sizeof(mcc), seq);
+            break;
+        }
+        case BootPhase::WaitMccReplayRsp: {
+            // Verified against Linux mld/mcc.c:175-199 (iwl_mld_apply_last_mcc):
+            // replay last firmware-confirmed MCC + source immediately after ZZ/GET_CURRENT.
+            bz::MccUpdateCmd mcc{};
+            mcc.mcc = replayMcc;
+            mcc.sourceId = replayMccSource;
             ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
                                 bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
                                 sizeof(mcc), seq);
@@ -573,6 +609,15 @@ void Machine::handleRx(const bz::RxMessage &msg) {
                 }
                 return;
             case BootPhase::WaitMccRsp:
+                recordMccResponse(msg.payload, msg.payloadLen);
+                if (replayMcc != 0u) {
+                    if (!submitBootStep(BootPhase::WaitMccReplayRsp)) faulted = true;
+                } else {
+                    if (!submitBootStep(BootPhase::WaitTxAntRsp)) faulted = true;
+                }
+                return;
+            case BootPhase::WaitMccReplayRsp:
+                recordMccResponse(msg.payload, msg.payloadLen);
                 if (!submitBootStep(BootPhase::WaitTxAntRsp)) faulted = true;
                 return;
             case BootPhase::WaitTxAntRsp:
@@ -1288,9 +1333,12 @@ bool Machine::progress(uint64_t now) {
             bz::MccUpdateCmd req{};
             req.mcc = mcc;
             req.sourceId = src;
+            uint8_t rspBuf[sizeof(bz::MccUpdateRespV8Header)]{};
             uint32_t rspLen = 0;
-            if (!sendSyncCmd(bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
-                             &req, sizeof(req), nullptr, 0, rspLen) && faulted) {
+            if (sendSyncCmd(bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
+                            &req, sizeof(req), rspBuf, sizeof(rspBuf), rspLen)) {
+                recordMccResponse(rspBuf, rspLen);
+            } else if (faulted) {
                 return false;
             }
         }
@@ -1661,6 +1709,10 @@ bool Machine::shutdown(Cause reason) {
     pendingMccUpdate = false;
     pendingMcc = 0;
     pendingMccSource = 0;
+    confirmedMcc = 0;
+    confirmedMccSource = 0;
+    replayMcc = 0;
+    replayMccSource = 0;
     syncCmdWaiting = false;
     rxBaMask = 0;
     __builtin_memset(rxBaBaid, 0, sizeof(rxBaBaid));

@@ -66,6 +66,8 @@ class Board {
     Counters ids{};
     ParsedUcodeStorage ucode{};
     FwErrorSnapshot lastFaultFwErr{};
+    uint16_t lastMcc = 0;
+    uint8_t lastMccSource = 0;
     alignas(Machine) uint8_t memory[sizeof(Machine)]{};
     Machine *current = nullptr;
     void snapshot(const Machine &);

@@ -122,7 +122,7 @@ class Product(unittest.TestCase):
         self.assertEqual(intel_entries[0]["ExecutablePath"], "Contents/MacOS/WhateverAir-Intel-macOS26")
         self.assertEqual(intel_entries[1]["BundlePath"], "WhateverBT-Intel-macOS26.kext")
         self.assertEqual(intel_entries[1]["ExecutablePath"], "Contents/MacOS/WhateverBTIntel")
-        self.assertNotIn("Lilu.kext", intel_entries[1]["Comment"])
+        self.assertIn("Lilu.kext", intel_entries[1]["Comment"])
 
     def test_release_notes(self):
         live = distribution.release_notes("1.0.0")

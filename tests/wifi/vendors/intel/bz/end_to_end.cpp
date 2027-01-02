@@ -162,8 +162,10 @@ public:
     bool initExtSeen = false;
     bool phyCfgSeen = false;
     bool mccUpdateSeen = false;
-    struct MccCapture { uint16_t mcc; uint8_t sourceId; };
+    struct MccCapture { uint16_t mcc; uint8_t sourceId; bool beforeTxAnt; };
     std::vector<MccCapture> mccUpdates;
+    uint32_t mccReplyStatus = mcc_status::newProfile;
+    bool mccReplyAsV8 = true;
     bool txAntSeen = false;
     bool btCfgSeen = false;
     bool socCfgSeen = false;
@@ -779,6 +781,28 @@ public:
                 cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
                 continue;
             }
+            if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::mccUpdate) {
+                MccUpdateCmd mcc{};
+                assert(wh.length == sizeof(mcc));
+                memcpy(&mcc, buf + sizeof(wh), sizeof(mcc));
+                if (!mccUpdateSeen) {
+                    assert(mcc.mcc == 0x5a5au && mcc.sourceId == mcc_source::getCurrent);
+                }
+                mccUpdates.push_back({mcc.mcc, mcc.sourceId, !txAntSeen});
+                mccUpdateSeen = true;
+                if (mccReplyAsV8) {
+                    MccUpdateRespV8Header rsp{};
+                    rsp.status = mccReplyStatus;
+                    rsp.mcc = (mcc.mcc == 0x5a5au) ? uint16_t(0x3030u) : mcc.mcc;
+                    rsp.sourceId = (mcc.mcc == 0x5a5au) ? mcc_source::getCurrent : mcc.sourceId;
+                    injectRx(wh.groupId, wh.cmd, 0, wh.sequence,
+                             reinterpret_cast<const uint8_t *>(&rsp), sizeof(rsp));
+                } else {
+                    injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
+                }
+                cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
+                continue;
+            }
             if (!(assertOnPhyCfg && wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::phyConfig)) {
                 injectRx(wh.groupId, wh.cmd, 0, wh.sequence, reinterpret_cast<const uint8_t *>(&ok), 4);
             }
@@ -817,15 +841,6 @@ public:
                 }
                 // Firmware delivers INIT_COMPLETE_NOTIF after PHY_CONFIGURATION_CMD!
                 injectRx(mld_cmd::grpLegacy, mld_cmd::initCompleteNotif, 0, seqRxNotificationBit, nullptr, 0);
-            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::mccUpdate) {
-                MccUpdateCmd mcc{};
-                assert(wh.length == sizeof(mcc));
-                memcpy(&mcc, buf + sizeof(wh), sizeof(mcc));
-                if (!mccUpdateSeen) {
-                    assert(mcc.mcc == 0x5a5au && mcc.sourceId == mcc_source::getCurrent);
-                }
-                mccUpdates.push_back({mcc.mcc, mcc.sourceId});
-                mccUpdateSeen = true;
             } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::txAntConfig) {
                 TxAntCfgCmd ant{};
                 assert(wh.length == sizeof(ant));
@@ -1732,8 +1747,43 @@ void testMccChubLarUpdate() {
     }
     assert(pci.mccUpdates.size() == 3 && pci.mccUpdates[2].mcc == 0x4a50u &&
            pci.mccUpdates[2].sourceId == 1u);
+    assert(machine.confirmedMccValue() == 0x4a50u && machine.confirmedMccSourceValue() == 1u);
 
-    assert(machine.shutdown(Cause::Requested));
+    // 4. Invalid MCC response status must NOT overwrite confirmed MCC state.
+    pci.mccReplyStatus = mcc_status::invalid;
+    MccChubNotif badUs{uint16_t((uint16_t('U') << 8) | uint16_t('S')), 1u, 0};
+    pci.injectRx(mld_cmd::grpLegacy, mld_cmd::mccChubUpdateNotif, 0, seqRxNotificationBit,
+                 reinterpret_cast<const uint8_t *>(&badUs), sizeof(badUs));
+    for (int i = 0; i < 4 && pci.mccUpdates.size() < 4; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(pci.mccUpdates.size() == 4 && machine.confirmedMccValue() == 0x4a50u &&
+           machine.confirmedMccSourceValue() == 1u);
+
+    const uint16_t savedMcc = machine.confirmedMccValue();
+    const uint8_t savedSrc = machine.confirmedMccSourceValue();
+    assert(machine.shutdown(Cause::Sleep));
+    assert(dma.liveCount() == 0);
+
+    // 5. Sleep/wake resume: replay saved MCC after initial ZZ/GET_CURRENT and BEFORE TX_ANT
+    //    (matching Linux mld/mcc.c:175-199 iwl_mld_apply_last_mcc).
+    SimBe200Air resumePci(dma);
+    assert(core.apply(Step::Resume, 0));
+    Machine resumed(resumePci, dma, radio, core, counters, host, auth);
+    resumed.setResumeMcc(savedMcc, savedSrc);
+    now += 100000;
+    bootMachine(resumed, resumePci, now);
+    assert(resumePci.mccUpdates.size() == 2 &&
+           resumePci.mccUpdates[0].mcc == 0x5a5au &&
+           resumePci.mccUpdates[0].sourceId == mcc_source::getCurrent &&
+           resumePci.mccUpdates[1].mcc == savedMcc &&
+           resumePci.mccUpdates[1].sourceId == savedSrc &&
+           resumePci.mccUpdates[1].beforeTxAnt &&
+           "Resume boot must replay confirmed LAR MCC immediately after ZZ/GET_CURRENT");
+    assert(resumed.confirmedMccValue() == savedMcc &&
+           resumed.confirmedMccSourceValue() == savedSrc);
+    assert(resumed.shutdown(Cause::Requested));
     assert(dma.liveCount() == 0);
 }
 

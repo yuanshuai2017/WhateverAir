@@ -108,6 +108,13 @@ constexpr uint8_t wifi = 5u;          // MCC_SOURCE_WIFI
 constexpr uint8_t getCurrent = 0x10u; // MCC_SOURCE_GET_CURRENT
 } // namespace mcc_source
 
+// Verified against Linux fw/api/nvm-reg.h:443-453 (enum iwl_mcc_update_status).
+namespace mcc_status {
+constexpr uint32_t newProfile = 0u;  // MCC_RESP_NEW_CHAN_PROFILE
+constexpr uint32_t sameProfile = 1u; // MCC_RESP_SAME_CHAN_PROFILE
+constexpr uint32_t invalid = 2u;     // MCC_RESP_INVALID
+} // namespace mcc_status
+
 // Verified against Linux fw/api/mac.h:142-149 (enum iwl_mac_data_policy).
 namespace mac_data_policy {
 constexpr uint16_t coexHighPriority = 1u << 5; // COEX_HIGH_PRIORITY_ENABLE
@@ -509,6 +516,20 @@ struct __attribute__((packed)) MccUpdateCmd {
     uint8_t reserved2[20];
 };
 static_assert(sizeof(MccUpdateCmd) == 28);
+
+// Verified against Linux fw/api/nvm-reg.h:395-408 (LAR_UPDATE_MCC_CMD_RESP_S_VER_8).
+struct __attribute__((packed)) MccUpdateRespV8Header {
+    uint32_t status;
+    uint16_t mcc;
+    uint8_t padding[2];
+    uint32_t cap;
+    uint16_t time;
+    uint16_t geoInfo;
+    uint8_t sourceId;
+    uint8_t reserved[3];
+    uint32_t nChannels;
+};
+static_assert(sizeof(MccUpdateRespV8Header) == 24);
 
 // Verified against Linux fw/api/nvm-reg.h:435-441 (LAR_MCC_NOTIFY_S_VER_2).
 struct __attribute__((packed)) MccChubNotif {

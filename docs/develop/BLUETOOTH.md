@@ -26,7 +26,13 @@ bt/
     │       ├── esco_msbc.hpp     # Pure C++ 0x0428 ↔ 0x043D onboard 16 kHz mSBC bridge
     │       ├── bridge.hpp        # Kernel USB HCI/eSCO interception & BAM ID remapping
     │       └── lilu.cpp          # Lilu user/kernel patch hook wiring
-    ├── intel/.gitkeep      # Reserved for future btintel backend
+    ├── intel/              # BE200 Gale Peak2 SFI/DDC loader + 12-rule standard USB HCI Tahoe patcher
+    │   ├── be200.hpp       # Intel TLV version check & 2-stage SFI/IML/DDC USB download state machine
+    │   ├── service.cpp     # IOKit USB personality & handoff entry
+    │   └── patch/
+    │       ├── be200_tahoe.hpp   # Single source of truth: 8087:0036 + 12 page-scoped Tahoe rules
+    │       ├── bridge.hpp        # Minimal _cs_validate_page adapter & 0xE9 route-conflict guard
+    │       └── lilu.cpp          # Lilu plugin entry (9 minimal imports, zero USB/HCI hooks)
     └── realtek/.gitkeep    # Reserved for future btrtl backend
 ```
 
@@ -112,8 +118,11 @@ sequenceDiagram
 
 ---
 
-## 7. Building Intel (`btintel`) and Realtek (`btrtl`) Backends
+## 7. Intel BE200 Backend (`bt/vendors/intel/`) & Realtek Path
 
-New Bluetooth vendors live strictly under `bt/vendors/<vendor>/` and reuse `bt/common/` (`hci.hpp`, `usb.hpp`, `patch/rules.hpp`, `patch/page_store.hpp`) without importing any MediaTek files:
-1. Implement the vendor's USB firmware download protocol (`btintel` / `btrtl`) and chip-ID verification.
-2. Add only the minimal, verified Tahoe rules and HCI filters actually needed by that vendor's silicon, backed by same-page witnesses and unit/mutation tests under `tests/bt/vendors/<vendor>/`.
+`bt/vendors/intel/` demonstrates how a second vendor reuses `bt/common/` without touching any MediaTek code:
+
+- **Firmware loader (`be200.hpp`)**: Runs Intel TLV identification and 2-stage SFI/IML/DDC upload over USB control/bulk/interrupt pipes for Gale Peak2 (`8087:0036`), verified by 11/11 loader mutations.
+- **Minimal Tahoe patcher (`patch/be200_tahoe.hpp`, `patch/bridge.hpp`, `patch/lilu.cpp`)**: Because Intel BE200 operates on Apple's standard USB HCI transport (`0`) + `THIRD_PARTY_DONGLE (0)`, it needs **zero** `IOUSBHostFamily` hooks, zero BAM ID remapping, and zero HCI/eSCO filters — **12 page-scoped `_cs_validate_page` rules** (`0xfff`: 7 base USB/chipset/A2DP rules plus 5 BT 5.x Extended LE rules `EnableExtendedLeEventMask`, `EnableExtendedScanning`, `EnableExtendedAdvertising`, `EnableEnhancedConnections`, `AlwaysSetExtAdvRandomAddr`) verified against Darwin 25 host binaries, ASan/TSan, and 21/21 patcher mutations (32/32 total).
+
+Future Realtek (`btrtl`) work follows the same strict isolation under `bt/vendors/realtek/`.

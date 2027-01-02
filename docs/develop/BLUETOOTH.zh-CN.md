@@ -26,7 +26,13 @@ bt/
     │       ├── esco_msbc.hpp     # 纯 C++ 0x0428 ↔ 0x043D 芯片侧 16 kHz mSBC 桥接
     │       ├── bridge.hpp        # 内核 USB HCI/eSCO 拦截与 BAM ID 自动重映射
     │       └── lilu.cpp          # Lilu 用户态/内核态钩子接线
-    ├── intel/.gitkeep      # 预留给后续 btintel 后端
+    ├── intel/              # BE200 Gale Peak2 SFI/DDC 加载器 + 12 条标准 USB HCI Tahoe 补丁规则
+    │   ├── be200.hpp       # Intel TLV 版本识别与 2 阶段 SFI/IML/DDC USB 下载状态机
+    │   ├── service.cpp     # IOKit USB 匹配与交接入口
+    │   └── patch/
+    │       ├── be200_tahoe.hpp   # 单源真理表：8087:0036 + 12 条页级 Tahoe 规则
+    │       ├── bridge.hpp        # 精简 _cs_validate_page 适配器与 0xE9 冲突检测
+    │       └── lilu.cpp          # Lilu 插件入口（仅 9 个最小符号，零 USB/HCI 钩子）
     └── realtek/.gitkeep    # 预留给后续 btrtl 后端
 ```
 
@@ -111,8 +117,11 @@ sequenceDiagram
 
 ---
 
-## 7. 扩展 Intel（`btintel`）与 Realtek（`btrtl`）蓝牙后端
+## 7. Intel BE200 蓝牙后端（`bt/vendors/intel/`）与 Realtek 扩展路径
 
-新增蓝牙厂商只需在 `bt/vendors/<vendor>/` 下独立实现，直接复用 `bt/common/` 而不触碰任何 MediaTek 代码：
-1. 实现对应芯片的 USB 固件下载协议与硬件芯片号校验。
-2. 仅添加经实证需要的 Tahoe 规则与 HCI 过滤器，为每条偏移规则配备同页见证字节，并在 `tests/bt/vendors/<vendor>/` 下补齐单测与变异用例。
+`bt/vendors/intel/` 完整展示了第二家厂商如何在零跨厂商引用的前提下复用 `bt/common/`：
+
+- **固件加载器（`be200.hpp`）**：通过 USB 控制/批量/中断管道完成 Gale Peak2（`8087:0036`）的 Intel TLV 识别与 2 阶段 SFI/IML/DDC 下载，经 11/11 项加载器变异验证。
+- **极简 Tahoe 补丁器（`patch/be200_tahoe.hpp`、`patch/bridge.hpp`、`patch/lilu.cpp`）**：Intel BE200 走 Apple 原生标准 USB HCI 传输（`0`）与 `THIRD_PARTY_DONGLE (0)`，因此**无需**任何 `IOUSBHostFamily` 钩子、BAM ID 重映射或 HCI/eSCO 改写，通过 **12 条页级 `_cs_validate_page` 规则**（`0xfff`：7 条基础 USB/芯片/A2DP 规则 + 5 条 BT 5.x Extended LE 规则 `EnableExtendedLeEventMask`、`EnableExtendedScanning`、`EnableExtendedAdvertising`、`EnableEnhancedConnections`、`AlwaysSetExtAdvRandomAddr`）即可完成适配，全部通过 Darwin 25 宿主二进制校验、ASan/TSan 与 21/21 项补丁器变异测试（总计 32/32）。
+
+后续 Realtek（`btrtl`）后端同样严格隔离在 `bt/vendors/realtek/` 下实现。

@@ -53,13 +53,13 @@ Goal: Expand MediaTek coverage beyond MT7922 and elevate shared Wi-Fi / AWDL cap
 
 ## Stage 1 — Intel Wi-Fi & Bluetooth Backend
 
-Goal: Build a clean Intel backend modeled on upstream Linux **`iwlwifi`** (MVM / MLD) and **`btintel`** inside `wifi/vendors/intel/`, `wifi/targets/intel/`, and `bt/vendors/intel/`, reusing the entire shared Wi-Fi, roaming, regulatory, and AWDL stack.
+Goal: Build a clean Intel backend modeled on upstream Linux **`iwlwifi`** (MVM / MLD) and **`btintel`** inside `wifi/vendors/intel/`, `wifi/targets/intel/`, and `bt/vendors/intel/`, reusing the entire shared Wi-Fi, roaming, regulatory, and AWDL stack. See [docs/develop/INTEL.md](develop/INTEL.md) ([中文](develop/INTEL.zh-CN.md)) for architecture details.
 
-| Target Family | Example Cards | Upstream Reference | Status |
-| --- | --- | --- | :---: |
-| Intel Wi-Fi 6 / 6E (AX200 / AX210 / AX211) | AX200, AX201, AX210, AX211 | Linux `iwlwifi` (MVM / MLD) | 🧭 Planned |
-| Intel Wi-Fi 7 (BE200 / BE201) | BE200, BE201 | Linux `iwlwifi` (MLD) | 🧭 Planned |
-| Intel USB Bluetooth | Companion Intel BT controllers | Linux `btintel` | 🧭 Planned |
+| Target Family | Example Cards / IDs | Upstream Reference | Status | Notes |
+| --- | --- | --- | :---: | --- |
+| Intel Wi-Fi 7 (BE200) — Station Wi-Fi 6 / HE80 | BE200 (`8086:272b`) | Linux `iwlwifi` (`mld/`) | ✅ Verified | Station Wi-Fi 6 HE80 2×2, WPA2-Personal / mixed CCMP+TKIP-group, MSI-X, TX/RX Block Ack, sleep/wake + LAR MCC resume replay verified on Tahoe 26.x (`x86_64`); P3 AWDL direct peer pending |
+| Intel BE200 USB Bluetooth (Gale Peak2) | BE200 BT (`8087:0036`) | Linux `btintel` | ✅ Verified | Standalone `WhateverBT-Intel-macOS26.kext` (in-kernel SFI/DDC loader + 12-rule Lilu Tahoe patcher, zero `BlueToolFixup.kext`) verified on real hardware: `0xfff` (12/12 rules), A2DP/HFP/AVRCP headset, BT toggle, and S3 sleep/wake recovery (`BTDeviceDestroyRestart`) |
+| Intel Wi-Fi 6 / 6E (AX200 / AX210 / AX211) & BE201 | AX200, AX201, AX210, AX211, BE201 | Linux `iwlwifi` (MVM / MLD) | 🧭 Planned | Future expansion reusing the Intel BZ/MLD & common layers |
 
 ---
 
