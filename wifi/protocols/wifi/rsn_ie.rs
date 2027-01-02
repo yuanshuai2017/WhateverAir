@@ -1,4 +1,5 @@
 //! Select viable WPA2 suites with one policy for WCL requests and advertisements.
+const TKIP: [u8; 4] = [0, 15, 172, 2];
 const CCMP: [u8; 4] = [0, 15, 172, 4];
 const PSK: [u8; 4] = [0, 15, 172, 2];
 const SAE: [u8; 4] = [0, 15, 172, 8];
@@ -20,9 +21,11 @@ fn list(input: &mut &[u8]) -> Option<(bool, bool, bool)> {
     Some((ccmp, psk, sae))
 }
 
-/// RSN, CCMP-128 and ordinary PSK only. No open fallback for mandatory PMF or SAE-only networks.
+/// RSN with CCMP-128 pairwise, CCMP-128 or TKIP group, and ordinary PSK only. No open fallback for
+/// mandatory PMF or SAE-only networks.
 pub fn personal(rsn: &[u8]) -> Option<bool> {
-    if le(rsn)? != 1 || rsn.get(2..6)? != CCMP {
+    let group = rsn.get(2..6)?;
+    if le(rsn)? != 1 || (group != CCMP && group != TKIP) {
         return None;
     }
     let mut tail = rsn.get(6..)?;

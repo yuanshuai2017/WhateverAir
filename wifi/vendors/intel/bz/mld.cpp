@@ -123,6 +123,14 @@ uint32_t computeHeHtcFlags(const LinkPhy &phy) {
     return flags;
 }
 
+// Verified against Linux mld/power.c:195-204 (POWER_KEEP_ALIVE_PERIOD_SEC = 25, >= 3 * DTIM).
+uint16_t computeKeepAliveSec(uint16_t bi, uint8_t dtim) {
+    const uint64_t us = 3ULL * uint64_t(bi ? bi : 100u) * uint64_t(dtim ? dtim : 1u) * 1024ULL;
+    const uint64_t sec = (us + 999999ULL) / 1000000ULL;
+    if (sec <= 25u) return 25u;
+    return sec > 65535u ? 65535u : uint16_t(sec);
+}
+
 void fillDefaultAcQos(AcQos (&ac)[5], const Wmm *wmm) {
     // WhateverAir Wmm::ac[] is in wire ACI order (0=BE, 1=BK, 2=VI, 3=VO).
     // Intel FW LinkConfigCmd::ac[] uses enum iwl_ac (0=AC_BK, 1=AC_BE, 2=AC_VI, 3=AC_VO)
@@ -401,7 +409,7 @@ bool MldController::sendSessionProt(CtxtAction action, uint32_t durationTu, uint
 }
 
 bool MldController::openStationMac(const MacAddress &mac, uint16_t &outSeq) {
-    if (macInstalled || !mac.valid()) return false;
+    if (macInstalled || linkInstalled || hasActiveConnection() || !mac.valid()) return false;
     localMac = mac;
     if (!sendMac(CtxtAction::Add, false, false, 0, false, outSeq)) {
         localMac = {};
@@ -411,8 +419,40 @@ bool MldController::openStationMac(const MacAddress &mac, uint16_t &outSeq) {
     return true;
 }
 
+bool MldController::openDefaultLink(uint16_t &outSeq) {
+    if (!macInstalled || linkInstalled || hasActiveConnection()) return false;
+    if (!sendLink(CtxtAction::Add, false, 0u, nullptr, nullptr, outSeq)) return false;
+    linkInstalled = true;
+    return true;
+}
+
+bool MldController::sendMacPower(uint16_t &outSeq) {
+    // Verified against Linux mld/power.c:160-258 & mld/constants.h:16-17:
+    // MAC_PM_POWER_TABLE v3 in CAM mode (flags=0) with keep_alive >= 25s and 100ms timeouts.
+    if (!macInstalled || !linkInstalled) return false;
+    MacPowerCmd req{};
+    req.idAndColor = 0u;
+    req.flags = 0u;
+    req.keepAliveSeconds = computeKeepAliveSec(beaconInterval, dtimPeriod);
+    req.rxDataTimeout = 100000u;
+    req.txDataTimeout = 100000u;
+    if (!cmd.submit(pci, mld_cmd::grpLegacy, mld_cmd::macPmPowerTable, mld_cmd::wireVersion,
+                    reinterpret_cast<const uint8_t *>(&req), sizeof(req), outSeq)) {
+        return false;
+    }
+    lastSeq = outSeq;
+    return true;
+}
+
+bool MldController::removeDefaultLink(uint16_t &outSeq) {
+    if (!macInstalled || !linkInstalled || hasActiveConnection()) return false;
+    if (!sendLink(CtxtAction::Remove, false, 0u, nullptr, nullptr, outSeq)) return false;
+    linkInstalled = false;
+    return true;
+}
+
 bool MldController::removeStationMac(uint16_t &outSeq) {
-    if (!macInstalled || phyInstalled || linkInstalled || staInstalled) return false;
+    if (!macInstalled || linkInstalled || hasActiveConnection()) return false;
     if (!sendMac(CtxtAction::Remove, false, false, 0, false, outSeq)) return false;
     macInstalled = false;
     localMac = {};
@@ -420,7 +460,9 @@ bool MldController::removeStationMac(uint16_t &outSeq) {
 }
 
 bool MldController::changeStationMac(const MacAddress &next, uint16_t &removeSeq, uint16_t &addSeq) {
-    if (!macInstalled || phyInstalled || linkInstalled || staInstalled || !next.valid()) return false;
+    if (!macInstalled || !linkInstalled || hasActiveConnection() || !next.valid()) return false;
+    uint16_t linkSeq = 0;
+    if (!removeDefaultLink(linkSeq)) return false;
     if (!sendMac(CtxtAction::Remove, false, false, 0, false, removeSeq)) return false;
     macInstalled = false;
     const MacAddress prev = localMac;
@@ -430,11 +472,13 @@ bool MldController::changeStationMac(const MacAddress &next, uint16_t &removeSeq
         return false;
     }
     macInstalled = true;
+    uint16_t pwrSeq = 0;
+    if (!openDefaultLink(linkSeq) || !sendMacPower(pwrSeq)) return false;
     return true;
 }
 
 bool MldController::prepare(const Profile &ap, ChannelSpec target) {
-    if (!macInstalled || phyInstalled || linkInstalled || staInstalled || !target.valid()) return false;
+    if (!macInstalled || !linkInstalled || hasActiveConnection() || !target.valid()) return false;
     MacAddress bssid{};
     __builtin_memcpy(bssid.bytes, ap.bssid, 6);
     if (!bssid.valid()) return false;
@@ -456,12 +500,11 @@ bool MldController::prepare(const Profile &ap, ChannelSpec target) {
     if (!sendPhy(CtxtAction::Add, target, seq)) return false;
     phyInstalled = true;
 
-    // Step 1: ADD inactive link (phy_id = 0xffffffff); Step 2: bind PHY 0 while inactive;
-    // Step 3: activate link (mld/mac80211.c:1311-1337).
-    if (!sendLink(CtxtAction::Add, false, 0u, nullptr, nullptr, seq)) return false;
-    linkInstalled = true;
+    // Default inactive LINK 0 is already resident (mld/mac80211.c:707); bind PHY 0 while
+    // inactive, then activate LINK 0 (mld/mac80211.c:1311-1337).
     if (!sendLink(CtxtAction::Modify, false, link_modify::ratesInfo, nullptr, nullptr, seq)) return false;
     if (!sendLink(CtxtAction::Modify, true, link_modify::active, nullptr, nullptr, seq)) return false;
+    linkActive = true;
 
     // Add STA 0 with mfp=1 (pre-authorized), initialize pre-assoc TLC v6 (mld/mac80211.c:1848),
     // and request session protection so firmware brings unassociated BSS_STA on medium!
@@ -475,8 +518,8 @@ bool MldController::prepare(const Profile &ap, ChannelSpec target) {
 }
 
 bool MldController::bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy) {
-    if (!macInstalled || !phyInstalled || !linkInstalled || !staInstalled || associated ||
-        !aid || aid > 2007u) {
+    if (!macInstalled || !phyInstalled || !linkInstalled || !linkActive || !staInstalled ||
+        associated || !aid || aid > 2007u) {
         return false;
     }
     const ChannelSpec op = phy.channel ? phy.operating() : activeChannel;
@@ -500,6 +543,7 @@ bool MldController::bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy) {
     }
     if (!sendSta(apBssid, aid, phy, needMfp, wmm.active, seq)) return false;
     if (!sendTlc(phy, isAuthNow, seq)) return false;
+    if (!sendMacPower(seq)) return false;
     // Cancel session protection AFTER setting MAC isAssoc=1 to preserve presence on medium (mld/mac80211.c:1734).
     if (sessionProtActive) {
         if (!sendSessionProt(CtxtAction::Remove, 0u, seq)) return false;
@@ -517,7 +561,7 @@ bool MldController::bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy) {
 }
 
 bool MldController::updateContention(const Wmm &wmm) {
-    if (!macInstalled || !linkInstalled || !associated) return false;
+    if (!macInstalled || !linkInstalled || !linkActive || !associated) return false;
     uint16_t seq = 0;
     wmmActive = wmm.active;
     return sendLink(CtxtAction::Modify, true, link_modify::qosParams, &wmm, &activePhy, seq);
@@ -643,22 +687,35 @@ bool MldController::clear(bool *submitted) {
         staInstalled = false;
         sent = true;
     }
-    if (linkInstalled) {
-        if (!sendLink(CtxtAction::Modify, false, link_modify::active, nullptr, nullptr, seq) ||
-            !sendLink(CtxtAction::Remove, false, 0u, nullptr, nullptr, seq)) {
-            return false;
+    if (linkActive || phyInstalled) {
+        if (linkActive) {
+            if (!sendLink(CtxtAction::Modify, false, link_modify::active, nullptr, nullptr, seq)) {
+                return false;
+            }
+            linkActive = false;
+            sent = true;
         }
-        linkInstalled = false;
-        sent = true;
-    }
-    if (phyInstalled) {
-        if (!sendPhy(CtxtAction::Remove, activeChannel, seq)) return false;
-        phyInstalled = false;
+        if (linkInstalled) {
+            if (!sendLink(CtxtAction::Remove, false, 0u, nullptr, nullptr, seq)) return false;
+            linkInstalled = false;
+            sent = true;
+        }
+        if (phyInstalled) {
+            if (!sendPhy(CtxtAction::Remove, activeChannel, seq)) return false;
+            phyInstalled = false;
+            sent = true;
+        }
+        // Verified against Linux mld/mac80211.c:1391 (iwl_mld_unassign_vif_chanctx):
+        // immediately re-add default inactive LINK 0 (phy_id=0xffffffff) so LINK 0 stays resident.
+        if (!sendLink(CtxtAction::Add, false, 0u, nullptr, nullptr, seq)) return false;
+        linkInstalled = true;
         sent = true;
     }
     activeChannel = {};
     activePhy = {};
     apBssid = {};
+    beaconInterval = 100;
+    dtimPeriod = 1;
     basicRates = 0;
     shortPreamble = false;
     wmmActive = false;
@@ -678,6 +735,12 @@ bool MldController::closeStationMac(bool *submitted) {
         return true;
     }
     uint16_t seq = 0;
+    // Verified against Linux mld/mac80211.c:767,780: remove default LINK 0 BEFORE removing MAC 0.
+    if (linkInstalled) {
+        if (!sendLink(CtxtAction::Remove, false, 0u, nullptr, nullptr, seq)) return false;
+        linkInstalled = false;
+        sent = true;
+    }
     if (!sendMac(CtxtAction::Remove, false, false, 0, false, seq)) return false;
     macInstalled = false;
     localMac = {};

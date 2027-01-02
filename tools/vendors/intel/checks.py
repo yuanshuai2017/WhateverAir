@@ -10,6 +10,7 @@ from tools.core.common import BUILD, SAN, WARN, run
 from tools.vendors.intel import bt, wifi
 
 WORKERS = max(1, os.cpu_count() or 1)
+PARALLEL = True
 
 
 def _parallel(tasks):
@@ -104,6 +105,8 @@ def check_mld_and_datapath():
 
 
 def check_end_to_end(extra_flags, debug):
+    from tools.analysis import hostap
+
     with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
         work = Path(tmp)
         bz_srcs = (
@@ -128,28 +131,33 @@ def check_end_to_end(extra_flags, debug):
             "tests/wifi/vendors/intel/bz/end_to_end.cpp",
             "tests/wifi/vendors/intel/bz/awdl_e2e.cpp",
         )
-        # Wave 1: build control.rs (which also creates libwhateverair_core.rlib once) + all C++ objects in parallel.
+        # Wave 1: build control.rs (which also creates libwhateverair_core.rlib once), hostap primitives
+        # folder, and all C++ objects in parallel.
         wave1 = _parallel([
             lambda: probe.host_object(work, "wifi/bridge/control.rs"),
+            lambda: hostap.prepare(work),
             *[lambda s=src: _compile_obj(work, s, extra_flags) for src in (*bz_srcs, *rest_srcs, *test_srcs)],
         ])
         control_o = wave1[0]
-        bz_objs = wave1[1:1 + len(bz_srcs)]
-        rest_objs = wave1[1 + len(bz_srcs):1 + len(bz_srcs) + len(rest_srcs)]
-        awdl_t, station_t, awdl_e2e_t = wave1[1 + len(bz_srcs) + len(rest_srcs):]
+        crypto_folder, _ = wave1[1]
+        bz_objs = wave1[2:2 + len(bz_srcs)]
+        rest_objs = wave1[2 + len(bz_srcs):2 + len(bz_srcs) + len(rest_srcs)]
+        awdl_t, station_t, awdl_e2e_t = wave1[2 + len(bz_srcs) + len(rest_srcs):]
 
-        # Wave 2: build remaining Rust bridge objects + link/run awdl-unit concurrently.
-        wifi_o, disc_o, _ = _parallel([
+        # Wave 2: build remaining Rust bridge objects + hostap crypto primitives + link/run awdl-unit.
+        wifi_o, disc_o, sec_o, crypto_o, _ = _parallel([
             lambda: probe.host_object(work, "wifi/bridge/wifi.rs",
                                       cfg=("--cfg", "wa_ba_probe") if debug else ()),
             lambda: probe.host_object(work, "wifi/bridge/discovery.rs",
                                       cfg=("--cfg", "wa_event_probe") if debug else ()),
+            lambda: probe.host_object(work, "wifi/bridge/security.rs"),
+            lambda: hostap.compile_object(work, crypto_folder),
             lambda: _compile_and_run(work, "awdl-unit", [*bz_objs, awdl_t, control_o],
                                      extra_flags=extra_flags),
         ])
 
-        # Wave 3: link and run station + AWDL end-to-end simulations in parallel.
-        all_objs = [*bz_objs, *rest_objs, control_o, wifi_o, disc_o]
+        # Wave 3: link and run station (with real Personal RSN/TKIP/CCMP) + AWDL E2E in parallel.
+        all_objs = [*bz_objs, *rest_objs, control_o, wifi_o, disc_o, sec_o, crypto_o]
         _parallel([
             lambda: _compile_and_run(work, "e2e-station", [*all_objs, station_t], extra_flags=extra_flags),
             lambda: _compile_and_run(work, "e2e-awdl", [*all_objs, awdl_e2e_t], extra_flags=extra_flags),

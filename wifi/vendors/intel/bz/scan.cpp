@@ -7,11 +7,6 @@ constexpr uint8_t defaultActiveDwellMs = 10u;   // IWL_SCAN_DWELL_ACTIVE (mld/sc
 constexpr uint8_t defaultPassiveDwellMs = 110u; // IWL_SCAN_DWELL_PASSIVE (mld/scan.c:20)
 constexpr unsigned maxActivePerSlice = 2u;
 
-uint8_t clampDwell(uint32_t ms, uint8_t fallback) {
-    if (!ms) return fallback;
-    return ms > 255u ? 255u : uint8_t(ms);
-}
-
 unsigned collectScanChannels(const ScanPlan &plan, const Region &region,
                              uint8_t (&channels)[scanMaxChansV4],
                              bool (&activeFlags)[scanMaxChansV4]) {
@@ -52,8 +47,8 @@ uint64_t remainingScanUs(const ScanPlan &plan, const Region &region, uint32_t cu
     const unsigned total = collectScanChannels(plan, region, channels, activeFlags);
     if (cursor >= total) return 0;
 
-    const uint8_t activeDwell = clampDwell(plan.activeMs, defaultActiveDwellMs);
-    const uint8_t passiveDwell = clampDwell(plan.passiveMs, defaultPassiveDwellMs);
+    const uint8_t activeDwell = defaultActiveDwellMs;
+    const uint8_t passiveDwell = defaultPassiveDwellMs;
     uint64_t totalUs = 0;
     unsigned idx = cursor;
     unsigned slices = 0;
@@ -83,8 +78,10 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
     const unsigned totalValid = collectScanChannels(plan, region, channels, activeFlags);
     if (totalValid == 0) return Submission::Refused;
 
-    const uint8_t activeDwell = clampDwell(plan.activeMs, defaultActiveDwellMs);
-    const uint8_t passiveDwell = clampDwell(plan.passiveMs, defaultPassiveDwellMs);
+    // Verified against Linux mld/scan.c:19-20,553-556: adaptive-dwell UMAC scans always pass
+    // IWL_SCAN_DWELL_ACTIVE (10) and IWL_SCAN_DWELL_PASSIVE (110), never raw OS dwell hints.
+    const uint8_t activeDwell = defaultActiveDwellMs;
+    const uint8_t passiveDwell = defaultPassiveDwellMs;
 
     unsigned startIdx = 0;
     unsigned endIdx = totalValid;
@@ -161,9 +158,9 @@ Submission UmacScanner::start(uint64_t ownerId, const ScanPlan &plan, const Regi
     req.scanParams.channelParams.nApsOverride[1] = 2u;  // SOCIAL_CHS
 
     // General scan parameters (v11), verified against Linux mld/scan.c:19-92,438-575.
+    // Regular single-iteration scans leave NTFY_ITER_COMPLETE clear (mld/scan.c:471).
     auto &gp = req.scanParams.generalParams;
-    uint16_t genFlags = scan_flags_v2::passAll | scan_flags_v2::ntfyIterComplete |
-                        scan_flags_v2::adaptiveDwell;
+    uint16_t genFlags = scan_flags_v2::passAll | scan_flags_v2::adaptiveDwell;
     if (!anyActive) {
         genFlags |= scan_flags_v2::forcePassive;
     } else if (ssidCount == 1u && directedCount == 1u) {

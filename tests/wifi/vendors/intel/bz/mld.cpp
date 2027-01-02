@@ -157,11 +157,16 @@ void testStationLifecycleAndPersistentMac0() {
     const wa::MacAddress mac1{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x01}};
     uint16_t seq = 0;
 
-    // 1. Open persistent MAC 0.
+    // 1. Open persistent MAC 0 + default inactive LINK 0 + MAC_PM_POWER_TABLE (Linux mld/mac80211.c:681-725).
     assert(mld.openStationMac(mac1, seq));
     assert(ring.acknowledge(seq));
-    assert(mld.hasMac() && !mld.hasLink());
-    assert(pci.cmds.size() == 1);
+    assert(mld.hasMac() && !mld.hasLink() && !mld.hasActiveConnection());
+    assert(mld.openDefaultLink(seq));
+    assert(ring.acknowledge(seq));
+    assert(mld.hasMac() && mld.hasLink() && !mld.hasActiveConnection());
+    assert(mld.sendMacPower(seq));
+    assert(ring.acknowledge(seq));
+    assert(pci.cmds.size() == 3);
     assert(pci.cmds[0].groupId == mld_cmd::grpMacConf &&
            pci.cmds[0].cmd == mld_cmd::macConfig &&
            pci.cmds[0].version == mld_cmd::wireVersion);
@@ -169,8 +174,28 @@ void testStationLifecycleAndPersistentMac0() {
     memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
     assert(mc.idAndColor == 0 && mc.action == uint32_t(CtxtAction::Add) && mc.macType == mac_type::bssSta);
     assert(memcmp(mc.localMldAddr, mac1.bytes, 6) == 0 && mc.client.isAssoc == 0 && mc.client.assocId == 0);
+    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf &&
+           pci.cmds[1].cmd == mld_cmd::linkConfig &&
+           pci.cmds[1].version == mld_cmd::wireVersion);
+    {
+        LinkConfigCmd lcDef{};
+        memcpy(&lcDef, pci.cmds[1].body.data(), sizeof(lcDef));
+        assert(lcDef.action == uint32_t(CtxtAction::Add) && lcDef.linkId == 0u &&
+               lcDef.macId == 0u && lcDef.phyId == 0xffffffffu && lcDef.active == 0u &&
+               lcDef.modifyMask == 0u && memcmp(lcDef.localLinkAddr, mac1.bytes, 6) == 0);
+    }
+    assert(pci.cmds[2].groupId == mld_cmd::grpLong &&
+           pci.cmds[2].cmd == mld_cmd::macPmPowerTable &&
+           pci.cmds[2].body.size() == sizeof(MacPowerCmd));
+    {
+        MacPowerCmd pm{};
+        memcpy(&pm, pci.cmds[2].body.data(), sizeof(pm));
+        assert(pm.idAndColor == 0u && pm.flags == 0u && pm.keepAliveSeconds == 25u &&
+               pm.rxDataTimeout == 100000u && pm.txDataTimeout == 100000u);
+    }
 
     // 2. Prepare association on ch 149 (20 MHz initial) for WPA2-Personal AP.
+    //    Default inactive LINK 0 already exists -> bind PHY 0 directly without duplicate LINK ADD!
     pci.cmds.clear();
     wa::Profile ap{};
     const uint8_t bssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
@@ -181,11 +206,11 @@ void testStationLifecycleAndPersistentMac0() {
     ap.capability = 0x400; // shortSlot
     ap.protection = wa::Protection::Personal;
     assert(mld.prepare(ap, wa::ChannelSpec(5, 149, 149, 20)));
-    assert(mld.hasLink() && !mld.isAssociated() && mld.hasSessionProtection());
-    // Expect Linux mld/mac80211.c:1311-1337,1710,1848 7-step prepare:
-    // PHY(ADD) -> LINK(ADD inactive) -> LINK(MODIFY bind phyId=0) -> LINK(MODIFY active=1)
+    assert(mld.hasLink() && mld.hasActiveConnection() && !mld.isAssociated() && mld.hasSessionProtection());
+    // Expect Linux mld/mac80211.c:1311-1337,1710,1848 6-step prepare on existing default LINK 0:
+    // PHY(ADD) -> LINK(MODIFY bind phyId=0 active=0) -> LINK(MODIFY active=1)
     //          -> STA(ADD mfp=1, ackEnabled=0) -> initial TLC v6 -> SESSION_PROTECTION_CMD(ADD).
-    assert(pci.cmds.size() == 7);
+    assert(pci.cmds.size() == 6);
     assert(mld.lastCommandSeq() == pci.cmds.back().seq);
     assert(pci.cmds[0].groupId == mld_cmd::grpLong && pci.cmds[0].cmd == mld_cmd::phyContext &&
            pci.cmds[0].version == mld_cmd::wireVersion);
@@ -197,48 +222,41 @@ void testStationLifecycleAndPersistentMac0() {
     }
     assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::linkConfig);
     {
-        LinkConfigCmd lcAdd{};
-        memcpy(&lcAdd, pci.cmds[1].body.data(), sizeof(lcAdd));
-        assert(lcAdd.action == uint32_t(CtxtAction::Add) && lcAdd.phyId == 0xffffffffu &&
-               lcAdd.active == 0 && lcAdd.modifyMask == 0);
-    }
-    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::linkConfig);
-    {
         LinkConfigCmd lcBind{};
-        memcpy(&lcBind, pci.cmds[2].body.data(), sizeof(lcBind));
+        memcpy(&lcBind, pci.cmds[1].body.data(), sizeof(lcBind));
         assert(lcBind.action == uint32_t(CtxtAction::Modify) && lcBind.phyId == 0u &&
                lcBind.active == 0u && lcBind.shortSlot == 1u &&
                (lcBind.modifyMask & link_modify::beaconTiming) == 0);
     }
-    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::linkConfig);
+    assert(pci.cmds[2].groupId == mld_cmd::grpMacConf && pci.cmds[2].cmd == mld_cmd::linkConfig);
     {
         LinkConfigCmd lcAct{};
-        memcpy(&lcAct, pci.cmds[3].body.data(), sizeof(lcAct));
+        memcpy(&lcAct, pci.cmds[2].body.data(), sizeof(lcAct));
         assert(lcAct.action == uint32_t(CtxtAction::Modify) && lcAct.phyId == 0u &&
                lcAct.active == 1u && lcAct.shortSlot == 1u &&
                (lcAct.modifyMask & link_modify::active) != 0 &&
                (lcAct.modifyMask & link_modify::beaconTiming) == 0);
     }
-    assert(pci.cmds[4].groupId == mld_cmd::grpMacConf && pci.cmds[4].cmd == mld_cmd::staConfig &&
-           pci.cmds[4].version == mld_cmd::wireVersion);
+    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::staConfig &&
+           pci.cmds[3].version == mld_cmd::wireVersion);
     {
         StaCfgCmd scPre{};
-        memcpy(&scPre, pci.cmds[4].body.data(), sizeof(scPre));
+        memcpy(&scPre, pci.cmds[3].body.data(), sizeof(scPre));
         assert(scPre.staId == 0u && scPre.mfp == 1u && scPre.ackEnabled == 0u);
     }
-    assert(pci.cmds[5].groupId == mld_cmd::grpDataPath && pci.cmds[5].cmd == mld_cmd::tlcConfig &&
-           pci.cmds[5].body.size() == sizeof(TlcConfigCmdV6));
+    assert(pci.cmds[4].groupId == mld_cmd::grpDataPath && pci.cmds[4].cmd == mld_cmd::tlcConfig &&
+           pci.cmds[4].body.size() == sizeof(TlcConfigCmdV6));
     {
         TlcConfigCmdV6 tlcPre{};
-        memcpy(&tlcPre, pci.cmds[5].body.data(), sizeof(tlcPre));
+        memcpy(&tlcPre, pci.cmds[4].body.data(), sizeof(tlcPre));
         assert(tlcPre.staMask == 1u && tlcPre.phyId == 0u && tlcPre.mode == tlc_mode::nonHt);
     }
-    assert(pci.cmds[6].groupId == mld_cmd::grpMacConf &&
-           pci.cmds[6].cmd == mld_cmd::sessionProtection &&
-           pci.cmds[6].body.size() == sizeof(SessionProtCmd));
+    assert(pci.cmds[5].groupId == mld_cmd::grpMacConf &&
+           pci.cmds[5].cmd == mld_cmd::sessionProtection &&
+           pci.cmds[5].body.size() == sizeof(SessionProtCmd));
     {
         SessionProtCmd sp{};
-        memcpy(&sp, pci.cmds[6].body.data(), sizeof(sp));
+        memcpy(&sp, pci.cmds[5].body.data(), sizeof(sp));
         assert(sp.idAndColor == 0u && sp.action == uint32_t(CtxtAction::Add) &&
                sp.confId == session_prot_conf::assoc && sp.durationTu >= 1000u);
     }
@@ -259,8 +277,9 @@ void testStationLifecycleAndPersistentMac0() {
     // LINK(MODIFY beaconTiming + heParams + qosFlags=(UPDATE_EDCA|TGN) + flags=BSS_COLOR_DIS),
     // STA(MODIFY mfp=1 ackEnabled=1 spLength=128 pktExt=7),
     // TLC_MNG_CONFIG_CMD v6 (20 MHz pre-authorized per Linux mld/tlc.c:540),
+    // MAC_PM_POWER_TABLE (mld/mac80211.c:1456 BSS_CHANGED_BEACON_INFO),
     // SESSION_PROTECTION_CMD(REMOVE) AFTER MAC isAssoc=1!
-    assert(pci.cmds.size() == 6);
+    assert(pci.cmds.size() == 7);
     assert(mld.lastCommandSeq() == pci.cmds.back().seq);
     PhyContextCmd pc{};
     memcpy(&pc, pci.cmds[0].body.data(), sizeof(pc));
@@ -290,10 +309,17 @@ void testStationLifecycleAndPersistentMac0() {
         memcpy(&tlc, pci.cmds[4].body.data(), sizeof(tlc));
         assert(tlc.staMask == 1u && tlc.phyId == 0u && tlc.mode == tlc_mode::he &&
                tlc.maxChWidth == tlc_cw::mhz20 && tlc.chains == tlc_chains::chainAb);
-        assert(pci.cmds[5].groupId == mld_cmd::grpMacConf &&
-               pci.cmds[5].cmd == mld_cmd::sessionProtection);
+        assert(pci.cmds[5].groupId == mld_cmd::grpLong &&
+               pci.cmds[5].cmd == mld_cmd::macPmPowerTable &&
+               pci.cmds[5].body.size() == sizeof(MacPowerCmd));
+        MacPowerCmd pmAssoc{};
+        memcpy(&pmAssoc, pci.cmds[5].body.data(), sizeof(pmAssoc));
+        assert(pmAssoc.idAndColor == 0u && pmAssoc.flags == 0u && pmAssoc.keepAliveSeconds == 25u &&
+               pmAssoc.rxDataTimeout == 100000u && pmAssoc.txDataTimeout == 100000u);
+        assert(pci.cmds[6].groupId == mld_cmd::grpMacConf &&
+               pci.cmds[6].cmd == mld_cmd::sessionProtection);
         SessionProtCmd spRm{};
-        memcpy(&spRm, pci.cmds[5].body.data(), sizeof(spRm));
+        memcpy(&spRm, pci.cmds[6].body.data(), sizeof(spRm));
         assert(spRm.idAndColor == 0u && spRm.action == uint32_t(CtxtAction::Remove) &&
                spRm.confId == session_prot_conf::assoc);
     }
@@ -344,17 +370,19 @@ void testStationLifecycleAndPersistentMac0() {
     assert(ring.acknowledge(pci.cmds[0].seq));
 
     // 5. Disconnect (clear): per Linux IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC (mld/mac80211.c:707)
-    //    & live BE200 UMAC 0x20103311, MUST send MAC_CONFIG(MODIFY, is_assoc=0, aid=0) BEFORE
-    //    STA_REMOVE(0), LINK deactivate/remove, and PHY remove — while keeping MAC 0 resident!
+    //    & iwl_mld_unassign_vif_chanctx (mld/mac80211.c:1391), MUST send MAC_CONFIG(MODIFY, is_assoc=0)
+    //    BEFORE STA_REMOVE(0), LINK deactivate/remove, PHY remove — and immediately re-add default
+    //    inactive LINK 0 (phyId=0xffffffff) so LINK 0 stays resident while unassociated!
     pci.cmds.clear();
     assert(mld.clear());
-    assert(mld.hasMac() && !mld.hasLink() && !mld.isAssociated());
+    assert(mld.hasMac() && mld.hasLink() && !mld.hasActiveConnection() && !mld.isAssociated());
     bool sawMacRemove = false;
     bool sawMacDeassoc = false;
     bool sawStaRemove = false;
     bool sawLinkDeactivate = false;
     bool sawLinkRemove = false;
     bool sawPhyRemove = false;
+    bool sawDefaultLinkReadd = false;
     for (const auto &c : pci.cmds) {
         assert(ring.acknowledge(c.seq));
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::macConfig) {
@@ -377,6 +405,13 @@ void testStationLifecycleAndPersistentMac0() {
                 assert(sawLinkDeactivate && "LINK_CONFIG must deactivate before REMOVE");
                 sawLinkRemove = true;
             }
+            if (lc.action == uint32_t(CtxtAction::Add) && lc.phyId == 0xffffffffu &&
+                lc.active == 0u && lc.modifyMask == 0u) {
+                assert(sawLinkRemove && sawPhyRemove &&
+                       "Default inactive LINK 0 must be re-added after LINK/PHY removal (mld/mac80211.c:1391)");
+                assert(memcmp(lc.localLinkAddr, mac1.bytes, 6) == 0);
+                sawDefaultLinkReadd = true;
+            }
         }
         if (c.groupId == mld_cmd::grpMacConf && c.cmd == mld_cmd::staRemove) {
             assert(sawMacDeassoc && "STA_REMOVE(0) must follow MAC_CONFIG(is_assoc=0) (UMAC 0x20103311)");
@@ -392,7 +427,8 @@ void testStationLifecycleAndPersistentMac0() {
         }
     }
     assert(!sawMacRemove && "MAC 0 must stay resident across roams/disconnects");
-    assert(sawMacDeassoc && sawStaRemove && sawLinkDeactivate && sawLinkRemove && sawPhyRemove);
+    assert(sawMacDeassoc && sawStaRemove && sawLinkDeactivate && sawLinkRemove &&
+           sawPhyRemove && sawDefaultLinkReadd);
 
     // 5b. Unassociated abort (prepare -> clear) MUST send SESSION_PROTECTION_CMD(REMOVE) BEFORE
     // deactivating LINK 0 (per mld/link.c:506), and Open AP bind() clears STA mfp=0 immediately.
@@ -447,22 +483,41 @@ void testStationLifecycleAndPersistentMac0() {
     assert(mld.clear());
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
 
-    // 6. Private Wi-Fi Address rotation removes MAC 0 (zeroed Remove cmd) and re-adds it with new MAC.
+    // 6. Private Wi-Fi Address rotation: LINK(REMOVE) -> MAC(REMOVE) -> MAC(ADD mac2) ->
+    //    LINK(ADD mac2) -> MAC_PM_POWER_TABLE (matches Linux remove_interface + add_interface).
     pci.cmds.clear();
     const wa::MacAddress mac2{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x02}};
     uint16_t rmSeq = 0, addSeq = 0;
     assert(mld.changeStationMac(mac2, rmSeq, addSeq));
-    assert(ring.acknowledge(rmSeq) && ring.acknowledge(addSeq));
-    assert(pci.cmds.size() == 2);
-    memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
-    assert(mc.action == uint32_t(CtxtAction::Remove) && mc.macType == 0 && mc.filterFlags == 0);
+    assert(pci.cmds.size() == 5);
+    for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
+    assert(pci.cmds[0].groupId == mld_cmd::grpMacConf && pci.cmds[0].cmd == mld_cmd::linkConfig);
+    memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Remove) && lc.phyId == 0xffffffffu);
+    assert(pci.cmds[1].seq == rmSeq && pci.cmds[1].cmd == mld_cmd::macConfig);
     memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Remove) && mc.macType == 0 && mc.filterFlags == 0);
+    assert(pci.cmds[2].seq == addSeq && pci.cmds[2].cmd == mld_cmd::macConfig);
+    memcpy(&mc, pci.cmds[2].body.data(), sizeof(mc));
     assert(mc.action == uint32_t(CtxtAction::Add) && memcmp(mc.localMldAddr, mac2.bytes, 6) == 0);
+    assert(pci.cmds[3].groupId == mld_cmd::grpMacConf && pci.cmds[3].cmd == mld_cmd::linkConfig);
+    memcpy(&lc, pci.cmds[3].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Add) && lc.phyId == 0xffffffffu &&
+           memcmp(lc.localLinkAddr, mac2.bytes, 6) == 0);
+    assert(pci.cmds[4].groupId == mld_cmd::grpLong && pci.cmds[4].cmd == mld_cmd::macPmPowerTable);
+    assert(mld.hasMac() && mld.hasLink() && !mld.hasActiveConnection());
 
-    // 7. Close MAC 0 cleanly on shutdown.
+    // 7. Close MAC 0 cleanly on shutdown: removes default LINK 0 BEFORE removing MAC 0.
     pci.cmds.clear();
     assert(mld.closeStationMac());
-    assert(!mld.hasMac());
+    assert(!mld.hasMac() && !mld.hasLink());
+    assert(pci.cmds.size() == 2);
+    assert(pci.cmds[0].groupId == mld_cmd::grpMacConf && pci.cmds[0].cmd == mld_cmd::linkConfig);
+    memcpy(&lc, pci.cmds[0].body.data(), sizeof(lc));
+    assert(lc.action == uint32_t(CtxtAction::Remove) && lc.phyId == 0xffffffffu);
+    assert(pci.cmds[1].groupId == mld_cmd::grpMacConf && pci.cmds[1].cmd == mld_cmd::macConfig);
+    memcpy(&mc, pci.cmds[1].body.data(), sizeof(mc));
+    assert(mc.action == uint32_t(CtxtAction::Remove));
     for (const auto &c : pci.cmds) assert(ring.acknowledge(c.seq));
     assert(ring.pending() == 0);
 
@@ -518,6 +573,10 @@ void testHeVht5GhzParity() {
     const wa::MacAddress mac{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x55}};
     uint16_t seq = 0;
     assert(mld.openStationMac(mac, seq));
+    assert(ring.acknowledge(seq));
+    assert(mld.openDefaultLink(seq));
+    assert(ring.acknowledge(seq));
+    assert(mld.sendMacPower(seq));
     assert(ring.acknowledge(seq));
 
     pci.cmds.clear();
@@ -638,6 +697,14 @@ void testNegativeGuards() {
     uint16_t seq = 0;
     const wa::MacAddress mcastMac{{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}};
     assert(!mld.openStationMac(mcastMac, seq));
+    // Cannot prepare before default LINK 0 is installed, and cannot remove MAC 0 while LINK 0 exists.
+    const wa::MacAddress validMac{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x99}};
+    assert(mld.openStationMac(validMac, seq) && ring.acknowledge(seq));
+    assert(!mld.prepare(ap, wa::ChannelSpec(5, 36, 36, 20)));
+    assert(mld.openDefaultLink(seq) && ring.acknowledge(seq));
+    assert(!mld.removeStationMac(seq));
+    assert(mld.removeDefaultLink(seq) && ring.acknowledge(seq));
+    assert(mld.removeStationMac(seq) && ring.acknowledge(seq));
 
     ring.reset();
     assert(dma.liveCount() == 0);

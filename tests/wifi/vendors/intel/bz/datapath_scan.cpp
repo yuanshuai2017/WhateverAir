@@ -276,6 +276,81 @@ void testRxMpduAndGp2Clock() {
     desc.mpduLen = 51;
     memcpy(buf, &desc, sizeof(desc));
     assert(!decodeRxMpdu(buf, sizeof(buf), 5004000ULL, clk, out));
+
+    // 5. Undecrypted protected multicast Data (SEC_NONE and SEC_UNKNOWN) must pass for software
+    //    group decryption (e.g. TKIP GTK), while undecrypted protected unicast/fragmented/ToDS/short
+    //    frames must be rejected.
+    {
+        uint8_t rawBuf[sizeof(RxMpduDescV3) + 64]{};
+        RxMpduDescV3 rdesc{};
+        rdesc.mpduLen = 64; // 26B QoS hdr + 2B MFLG2_PAD + 32B TKIP IV/body/MIC/ICV + 4B FCS
+        rdesc.macFlags1 = 0x20u; // 4-byte FCS
+        rdesc.macFlags2 = rx_status::mflg2Pad;
+        rdesc.macPhyBand = (0u << 6); // 5 GHz
+        rdesc.energyA = 50;
+        rdesc.channel = 36;
+        uint8_t *rmpdu = rawBuf + sizeof(rdesc);
+        rmpdu[0] = 0x88; // QoS Data
+        rmpdu[1] = 0x42; // FromDS + Protected
+        memset(rmpdu + 4, 0xff, 6); // Broadcast DA
+        rmpdu[22] = 0x10; // frag=0, seq=1
+
+        for (uint32_t secBits : {rx_status::secNone, rx_status::secUnknown}) {
+            rdesc.status = rx_status::crcOk | rx_status::overrunOk | secBits;
+            memcpy(rawBuf, &rdesc, sizeof(rdesc));
+            DecodedRxMpdu rout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005000ULL, clk, rout));
+            assert(!rout.ccmpDecrypted && rout.rawGroupCiphertext && !rout.cipherRejected &&
+                   rout.padLen == 2u && rout.frameLen == 58u && rout.macHdrLen == 26u);
+        }
+
+        // Plaintext multicast Data must NOT set rawGroupCiphertext or cipherRejected.
+        rmpdu[1] = 0x02;
+        rdesc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::secNone;
+        memcpy(rawBuf, &rdesc, sizeof(rdesc));
+        {
+            DecodedRxMpdu pout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005050ULL, clk, pout));
+            assert(!pout.ccmpDecrypted && !pout.rawGroupCiphertext && !pout.cipherRejected);
+        }
+        rmpdu[1] = 0x42;
+
+        // Protected unicast with SEC_NONE or SEC_UNKNOWN must be rejected.
+        rmpdu[4] = 0x02;
+        for (uint32_t secBits : {rx_status::secNone, rx_status::secUnknown}) {
+            rdesc.status = rx_status::crcOk | rx_status::overrunOk | secBits;
+            memcpy(rawBuf, &rdesc, sizeof(rdesc));
+            DecodedRxMpdu rout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005100ULL, clk, rout));
+            assert(!rout.ccmpDecrypted && !rout.rawGroupCiphertext && rout.cipherRejected);
+        }
+        rmpdu[4] = 0xff;
+
+        // Fragmented, ToDS, or undersized (< 48B) protected multicast frames must be rejected.
+        rmpdu[22] = 0x11; // frag=1
+        rdesc.status = rx_status::crcOk | rx_status::overrunOk | rx_status::secNone;
+        memcpy(rawBuf, &rdesc, sizeof(rdesc));
+        {
+            DecodedRxMpdu fout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005200ULL, clk, fout));
+            assert(!fout.rawGroupCiphertext && fout.cipherRejected);
+        }
+        rmpdu[22] = 0x10;
+        rmpdu[1] = 0x41; // ToDS + Protected
+        {
+            DecodedRxMpdu tout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005250ULL, clk, tout));
+            assert(!tout.rawGroupCiphertext && tout.cipherRejected);
+        }
+        rmpdu[1] = 0x42;
+        rdesc.mpduLen = 52; // 52 - 2 (pad) - 4 (FCS) = 46 < 48
+        memcpy(rawBuf, &rdesc, sizeof(rdesc));
+        {
+            DecodedRxMpdu sout{};
+            assert(decodeRxMpdu(rawBuf, sizeof(rawBuf), 5005300ULL, clk, sout));
+            assert(!sout.rawGroupCiphertext && sout.cipherRejected);
+        }
+    }
 }
 
 void testTxQueueGen3() {
@@ -440,6 +515,8 @@ void testUmacScannerV18() {
     wa::ScanPlan plan{};
     plan.method = wa::ScanMethod::Active;
     plan.specified = 1;
+    plan.activeMs = 110;  // Tahoe airportd sends dwellTime=110ms; FW MUST still receive Linux 10/110!
+    plan.passiveMs = 200;
     plan.channels[1] = 2;
     plan.channels[36] = 2;
     plan.channels[52] = 1;
@@ -495,8 +572,15 @@ void testUmacScannerV18() {
            preq.buf[preq.commonData.offset + sizeof(extraProbeIe) + 5] == 8u &&
            "common_data must append plan.probe IEs and WFA TPC Report IE");
     assert((req.scanParams.generalParams.flags & scan_flags_v2::passAll) != 0);
+    assert((req.scanParams.generalParams.flags & scan_flags_v2::ntfyIterComplete) == 0 &&
+           "Regular single-iteration UMAC scan must not set NTFY_ITER_COMPLETE (mld/scan.c:471)");
     assert((req.scanParams.generalParams.flags & scan_flags_v2::adaptiveDwell) != 0);
     assert((req.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) != 0);
+    assert(req.scanParams.generalParams.activeDwell[0] == 10u &&
+           req.scanParams.generalParams.activeDwell[1] == 10u &&
+           req.scanParams.generalParams.passiveDwell[0] == 110u &&
+           req.scanParams.generalParams.passiveDwell[1] == 110u &&
+           "UMAC adaptive dwell must use Linux IWL_SCAN_DWELL_ACTIVE=10 / PASSIVE=110 (mld/scan.c:553)");
     assert(req.scanParams.generalParams.adwellDefault2g == 2u &&
            req.scanParams.generalParams.adwellDefault5g == 8u &&
            req.scanParams.generalParams.adwellDefaultSocialChn == 10u &&
@@ -598,6 +682,8 @@ void testUmacScannerV18() {
                sreq.scanParams.generalParams.adwellMaxBudget == 80u);
         assert((sreq.scanParams.generalParams.flags & scan_flags_v2::useAllRxChains) == 0 &&
                "Wildcard active scan must not set USE_ALL_RX_CHAINS (mld/scan.c:455)");
+        assert((sreq.scanParams.generalParams.flags & scan_flags_v2::ntfyIterComplete) == 0 &&
+               "Regular sliced scan must not set NTFY_ITER_COMPLETE");
         assert((sreq.scanParams.generalParams.flags & scan_flags_v2::multiSsid) == 0 &&
                "Regular PASS_ALL scan must not set MULTI_SSID (mld/scan.c:440-496)");
         assert(sreq.scanParams.channelParams.count >= 1 && sreq.scanParams.channelParams.count <= 2);

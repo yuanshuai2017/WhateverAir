@@ -64,6 +64,22 @@ void parse() {
     p[0x14]=8;
     p[0xd6+20]=64;
     assert(decode()==2);
+    // Accept WPA/WPA2 mixed flag (upper = 2 | 8) and RSN IE with Group TKIP + Pairwise CCMP.
+    p[0xd6+20]=0;
+    p[0x14]=10;
+    p[0xd6+7]=2;
+    assert(decode()==1 && j.protection==Protection::Personal);
+    // Reject Group WEP-40, Pairwise TKIP-only, and pure WPA1 (no WPA2 bit).
+    p[0xd6+7]=1;
+    assert(decode()==2);
+    p[0xd6+7]=2;
+    p[0xd6+13]=2;
+    assert(decode()==2);
+    p[0xd6+13]=4;
+    p[0x14]=2;
+    assert(decode()==2);
+    p[0x14]=8;
+    p[0xd6+7]=4;
     p[0xd4]=255;
     assert(!decode());
     SystemChannels a{};

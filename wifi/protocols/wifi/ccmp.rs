@@ -25,8 +25,11 @@ pub fn open(s: &Exchange, frame: &[u8], out: &mut [u8]) -> Option<(usize, u64, u
     if iv[2] != 0 || iv[3] & 0x3f != 0x20 || !(8..=1512).contains(&cipher.len()) {
         return None;
     }
+    if s.tkip_group() {
+        return None;
+    }
     let slot = iv[3] >> 6;
-    let key = s.group_key(slot)?;
+    let key = s.group_key(slot)?.first_chunk::<16>()?;
     let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
     if pn == 0 {
         return None;

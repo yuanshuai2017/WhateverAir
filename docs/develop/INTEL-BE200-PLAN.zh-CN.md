@@ -2,7 +2,7 @@
 
 > 本文档作为主规划与跨会话交接文档：严格区分 **实机已验证** 与 **仅离线通过 / 待开发**，供新会话直接按阶段接力开发。
 >
-> **工作分支**：`feat/intel-be200`（本地最新提交 `4dd9e6a`，未推送）  
+> **工作分支**：`feat/intel-be200`（本地基线提交 `bb19fc1`，未推送）  
 > **参考硬件**：Intel BE200 Wi-Fi (`8086:272b`, `hwRev=0x0472`, `hwRfId=0x00112200`, `skuId0=0x00061120`) + Gale Peak2 BT (`8087:0036`, `0x1c`)  
 > **参考上游**：Linux `iwlwifi` (`mld/`) 与 `iwlwifi-gl-c0-fm-c0-c110.ucode`
 
@@ -15,37 +15,40 @@
 | 模块 | 状态 | 实机验证边界 |
 | --- | :---: | --- |
 | **Bluetooth (`8087:0036`)** | ✅ 可用（冻结） | `WhateverBT-Intel-macOS26.kext` 完成 2 阶段 SFI/IML/DDC 加载，配合 `BlueToolFixup.kext` 由 `bluetoothd` 接管工作；**现阶段不改动蓝牙 kext** |
-| **Wi-Fi 启动与扫描** | ✅ 已通过 | Context Info v2、分片 PNVM、串行启动 HCMD、国家码更新、UMAC Scan v18 正常扫描并显示列表 |
-| **Wi-Fi 关联与联网（WPA2 / 5 GHz VHT80）** | ✅ 已通过（热点，P1 达成） | 实机跑通 Auth → Assoc → WPA2 四次握手 → 硬件 CCMP → MSI-X 单向量中断（`useMsix=1, irqEdges=73,210`）+ 固件自治 TX BA + RX BAID + 512 项 RX 环；5 GHz VHT80 2x2（`txMbps=866`）中科大测速实机达 **下载 325.96 Mbps / 上传 90.23 Mbps**（延迟 25.7 ms、抖动 3.03 ms），累计 419,157 RX / 309,317 TX 实现 **`rxDiscarded=0`、`drops=0`、`dataFailed=0`、`scanFailures=0/48`、`probeResponses=48`、`boots=1/failures=0`**（DEBUG UUID `292F4A73-4A49-3F7E-A40B-0622F8D877FF`） |
+| **Wi-Fi 启动与扫描** | ✅ 已通过 | Context Info v2、分片 PNVM、串行启动 HCMD（含 `BT_CONFIG`、常驻默认 `LINK 0`、`MAC_PM_POWER_TABLE`）、`MCC_CHUB_UPDATE_CMD` LAR 响应、UMAC Scan v18；实机冷启 + 开关 Wi-Fi + 27/27 扫描（62/62 分片、`expired=0`、`scanFailures=0`、`beacons=117`/`probeResponses=100`）全程零断言 |
+| **Wi-Fi 关联与联网（WPA2 / 混合 TKIP 组播 / 5 GHz HE80）** | ✅ 已通过（热点 + 家用路由，P0/P1 达成） | 实机跑通 Auth → Assoc → WPA2 四次握手（含 `WPA/WPA2 (TKIP)` 混合模式单播 CCMP-128 + 软件 TKIP 组播）→ MSI-X 单向量中断（`useMsix=1`）+ 固件自治 TX BA + 8 TID RX BAID + 512 项 RX 环；家用 5 GHz Wi-Fi 6 路由实机协商 **802.11ax HE80 2×2 MCS 11（`txMbps=1200`）**，公网测速达 **下载 786 Mbps / 上传 105–121.5 Mbps**（延迟 14–19.8 ms、抖动 1.11–1.42 ms）；新版 DEBUG UUID `F88E9C10-276D-3817-BB42-AD0879C0D898` 实机冷启动 + Wi-Fi 开关（`off=1, on=1`）+ Private MAC 轮换（`addressCalls=4`）+ 断链重连（`joins=2/2, leaves=1`）达成 **`failures=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`、`scanFailures=0/27`、`rxDiscarded=0`、`drops=0`、`dataFailed=0`、`keyErrors=0`** |
 
 ### 实机已暴露问题（附当前遥测线索）
 
-1. **自家路由器连不上（根因已实机定位：路由器为 `WPA/WPA2 (TKIP)` 混合模式）**
-   - iPhone 端确认该路由器广播 `WPA/WPA2 (TKIP)`（RSN 组播加密为 TKIP 而非 CCMP-128），被共享层 [rsn_ie.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/rsn_ie.rs) 诚实拒绝对接（仅支持纯 WPA2-CCMP 及 WPA2/WPA3-CCMP 混合，手机热点 WPA2/WPA3-CCMP 已实机通过）。
-   - 路由器侧改为 `WPA2-PSK (AES)` / `WPA2/WPA3 (AES)` 即可直连并跑满 HT/VHT/HE；若确需兼容 TKIP 组播，需作为公共层（`wifi/protocols/`、`wifi/bridge/` 与各 vendor）的独立需求评估。
+1. **家用路由器（`WPA/WPA2 (TKIP)` 混合模式）已实机打通 ✅**
+   - 经路线 B 共享层单播 CCMP-128 + 软件组播 TKIP（[rsn_ie.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/rsn_ie.rs)、[tkip.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/tkip.rs)、[rsn.rs](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/protocols/wifi/rsn.rs)、[client.cpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/bridge/client.cpp)、[datapath.cpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/vendors/intel/bz/datapath.cpp)）与 Tahoe 前端能力位补齐（[identity.hpp](file:///Users/yuanshuai/Library/CloudStorage/OneDrive-个人/whateverair/wifi/frontends/apple/tahoe/identity.hpp) 随 `wpa2Personal` 置 `capabilities[0] |= 0x02`，修复 `Apple80211Associate2` `-3903` 拒连），已在实机稳定连上自家 5 GHz Wi-Fi 6 混合路由，测速 786 Mbps 下行 / 105–121.5 Mbps 上行。
 
-2. **联网测速低于 30 Mbps**
-   - 实机遥测已直接确认 4 个明确瓶颈：
-     1. **中断未触发**：`irqActive=1, irqEdges=0`（`useMsix=0`），当前全靠 2–8 ms 定时轮询收发包；
-     2. **未启用 Block Ack / A-MPDU 聚合**：`txBa=0, rxBa=0`（`txRequest=483, txExpired=482`；`rxRequest=3, rxRefused=3`），`Machine` 尚未实现 `RX_BAID_ALLOCATION_CONFIG_CMD` (`0x05/0x16`) 与 BA 协商，且 BE200 TX A-MPDU 为固件自治（`IEEE80211_HW_TX_AMPDU_SETUP_IN_HW`）；
-     3. **RX 环深度偏小**：当前仅 64 槽位（56 可用，上限支持 512）；
-     4. **频宽/制式受限**：热点测试落在 2.4 GHz 20 MHz HT（`phyMode=1, widthMHz=20`）。
+2. **实机断链与运行期固件断言记录**
+   - ✅ **实机已验证修复**：`UMAC 0x20103311` 断链断言已实机验证消除（`leaves=1` 零断言）。
+   - ✅ **实机已验证修复**：针对两次未关联扫描期间触发的 **`UMAC 0x20102806`**（`umacData2=64`, `lmacErrId=0x71`, `WAFaultResult=fw-sw-err`），对照上游 Linux `iwlwifi/mld/` 与 `c110.ucode` TLV 48 补齐 6 处协议偏差：
+     1. 启动序列 `TX_ANT_CONFIGURATION_CMD` (`0x98`) 后、`SOC_CONFIGURATION_CMD` (`0x02/0x01`) 前串行下发 **`BT_CONFIG`** (`0x01/0x9b`, v6, 8 B: `BT_COEX_NW | MPLUT_ENABLED | HIGH_BAND_RET`)；
+     2. `MAC 0` 打开后立即常驻默认非激活 **`LINK 0`**（`phy_id=0xffffffff`）并下发 **`MAC_PM_POWER_TABLE`**（`0x01/0xa9`, v3, 20 B CAM + 25 s keep-alive + 100 ms 超时），`prepare()` 直接绑定该默认链路、`bind()` 更新 `MAC_PM_POWER_TABLE`、`clear()` 拆解后立即重建默认非激活 `LINK 0`（匹配 Linux `mld/mac80211.c:707,722,1391,1456`，保证每次未关联 UMAC 扫描的 `scanStartMacOrLinkId=0` 均指向真实存在的 `LINK 0`），Private MAC 轮换与关机按 `LINK 0 → MAC 0` 顺序拆解；
+     3. `UmacScanner` 常规单次扫描清除 **`NTFY_ITER_COMPLETE`** 并按 Linux `mld/scan.c:19-20,553-556` 固定下发 `IWL_SCAN_DWELL_ACTIVE = 10` / `IWL_SCAN_DWELL_PASSIVE = 110`（消除 Tahoe `dwellTime=110ms` 透传导致 `activeDwell=110 > adwellMaxBudget=100` 的非法组合）；
+     4. 处理固件 LAR 异步通知 **`MCC_CHUB_UPDATE_CMD`**（`0x00/0xc9`, v2, 4 B），扫描结束后在 `Machine::progress()` 异步回发 `MCC_UPDATE_CMD` 并按 `mld/mcc.c:267` 在关联态忽略 `MCC_SOURCE_WIFI`；
+     5. 修正 `AwdlController` 未关联 `BSS_STA`（`MAC 2`）过滤位为 `ACCEPT_GRP | ACCEPT_BEACON` 且 `wifiGen.heSupport = 0`（匹配 `mld/iface.c:232-275,354-362`）；
+     6. `captureFwError()` 扩展读取 UMAC 完整 15-dword 断言表，将 `umacIlink2` / `umacCmdHeader` / `umacNicIsrPref` 纳入 `WABE200` v5（45 dwords）。
+   - 实机复测（DEBUG UUID `F88E9C10-276D-3817-BB42-AD0879C0D898`）：冷启动 + 未关联扫描（27/27、62/62 分片、`expired=0`）+ Wi-Fi 开关（`off=1, on=1`, `stops=1`）+ Private MAC 轮换（`addressCalls=4`）+ 家用路由连网与断链重连（`joins=2/2, leaves=1`）全程 **`failures=0`、`faultBoot=0`、`WAFaultStep/Result=none`、`umacErrValid=0`、`lmacErrValid=0`**（接下来切 RELEASE 版进入 P2 睡眠/唤醒与长时稳定性验证）。
 
 ---
 
 ## 2. 后续开发路线图（建议每阶段开一个独立开发会话）
 
-### P0 — 打通家用路由器 & 消除运行期偶发重启（优先级：最高；代码已实现并离线通过，待实机验证）
+### P0 — 打通家用路由器 & 消除运行期偶发重启（✅ 实机验证达成）
 
 - **目标**：连上主流家用路由器（含 5 GHz Wi-Fi 5/6 及常见 WPA2/WPA3 过渡路由），将 `scanFailures` 与 `runtime-exit` 降为 0。
 - **关键任务**：
-  1. ⏳ **实机待测**：实机连接自家路由器时采集 `WAStation` / `WABoard` / `WABE200` 变化及 `airportd` / `IO80211` 拒绝原因，先确认是否因 WPA3-only / 强制 PMF 被 `airportd` 或 RSN 拒绝；
-  2. ✅ **已实现（部分实机验证）**：对照 Linux `iwlmld`（`mld/{phy,link,sta,tlc,iface,mac80211}.c`）补齐 5 GHz 40/80/160 MHz + VHT/HE 参数：`PhyContextCmd` SBB 带宽与控制信道、`LinkConfigCmd` BSS Color / `frameTimeRtsTh` / AP `basicRates` + 强制基础速率 / 2.4 GHz 短前导、`StaCfgCmd` 按 `HE_MAC_CAP2_ACK_EN` 门控 `ackEnabled` + `spLength=128` + A-MPDU 尺寸/间距 + `pktExt`（nominal padding）+ `htcFlags`、`MacConfigCmd` 未授权高优 BT Coex（`COEX_HIGH_PRIORITY_ENABLE`）、`TlcConfigCmdV6` 全发射链 `chainAb` + VHT 20 MHz 屏蔽 MCS 9 + 160 MHz 速率槽 + 能力门控 LDPC/STBC + 4-way 握手期间 20 MHz 授权后升宽（并按 Linux `iwl_mld_send_cmd_pdu` 保持 `waitCmdAck()` 不假设 `SEC_KEY_CMD` 等 MLD 控制命令首字为 `0`）；**新增修复实机断链 100% 触发的 UMAC `0x20103311`（`ADVANCED_SYSASSERT`）**：按 Linux `mld/mac80211.c:707`（`IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC`）与 `mld/sta.c:914-936` 重排 `MldController::disassociate()` / `Machine::teardownStation()` 拆解时序——先清 RX BAID / Session Protection / CCMP 密钥并先发 `MAC_CONFIG(MODIFY, is_assoc=0, assoc_id=0)` 等待 ACK，再执行 `TXPATH_FLUSH(0)`、释放 TVQM 队列、`STA_REMOVE(0)`、`LINK_CONFIG(active=0/REMOVE)`、`PHY_CONTEXT(REMOVE)`（仅离线已验证，待实机复测）；
-  3. ✅ **已实现并持续实机调优**：修复 `scanFailures` 与通配主动扫描静默根因：`UmacScanner` 按 `work.cursor` 在 `WA_SCAN_SLICES` 400 ms 窗口内分片（每片最多 2 个主动信道或 1 个被动信道、分片 `adwellMaxBudget` 上限 60/80 ms，实机 `WAScanProbe` 已从 8/12 超时降至 1/27–3/38）、补齐 `ScanProbeReq` 2.4/5 GHz Supported Rates + DS Param + WFA TPC Report IE 及定向 BSSID、**按 Linux `mld/scan.c:663-674,854,455` 为通配主动扫描补齐 0 长度 `directScan` 项并置位 `channelConfig[].flags` SSID 位图（解决实机 `beacons=295 / probeResponses=2` 实际退化为被动扫描的问题）且仅单一定向 SSID 置 `USE_ALL_RX_CHAINS`、移除非必要的 `MULTI_SSID`**、关联态分片使用 WILD 120/30 ms（非分片 FRAGMENTED 44/95 ms）、异步检查 `SCAN_REQ_UMAC` 失败响应并及时清理状态、补充 `latestScanResumeUs()` 供 AWDL 仲裁；
-  4. ⏳ **条件项（视实机结果决定）**：若实机确认路由器为 WPA3-only / 强制 802.11w PMF，按架构分层规划共享层 WPA3-SAE / PMF 支持（归属 `wifi/protocols/`、`wifi/bridge/`、`wifi/frontends/`，不得写进 Intel 私有层）。
-- **验收标准**：家用路由器稳定关联、获取 DHCP 并联网，持续在线 10 分钟以上 `boots=1, failures=0, scanFailures=0`。
+  1. ✅ **已实机验证**：家用路由器 `wpa2-personal-mixed`（`rsn=[mcast=tkip, ucast={ tkip aes_ccm }, auths={ psk }, mfp=no]` + `wpa=[...]`）通过路线 B 单播 CCMP-128 + 软件 TKIP 组播及 Tahoe `capabilities[0] |= 0x02`（`APPLE80211_CAP_TKIP`）稳定连网；
+  2. ✅ **已实机验证（`UMAC 0x20103311` 与 `UMAC 0x20102806` 均已消除）**：对照 Linux `iwlmld` 补齐 5 GHz 40/80/160 MHz + VHT/HE 参数、`IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC` 断链顺序、`BT_CONFIG`、常驻默认 `LINK 0` + `MAC_PM_POWER_TABLE`、`MCC_CHUB_UPDATE_CMD` LAR 回调及未关联 `MAC 2` 过滤位；
+  3. ✅ **已实机验证**：修复 `scanFailures` 与通配主动扫描静默根因，固定 Linux `activeDwell=10 / passiveDwell=110` 并清除常规单次扫描 `NTFY_ITER_COMPLETE`，实机达成 `scans=27/27, scanFailures=0, WAScanProbe=62/62, expired=0`；
+  4. ✅ **已实机验证**：公共层实现 WPA2-Personal 混合模式 **Pairwise CCMP-128 + Group TKIP** 与 Tahoe `APPLE80211_CAP_TKIP`；若未来遇纯 WPA3-SAE / 强制 802.11w PMF 路由再单列规划。
+- **验收状态**：家用 5 GHz Wi-Fi 6 路由冷启、扫描、关联、Wi-Fi 开关与断链重连均实机达成 `failures=0, scanFailures=0`。
 
-### P1 — 吞吐量与延迟优化（实机已验证达成：5 GHz VHT80 下载 325.96 Mbps / 上传 90.23 Mbps，`rxDiscarded=0`）
+### P1 — 吞吐量与延迟优化（✅ 实机验证达成：5 GHz HE80 下载 786 Mbps / 上传 105–121.5 Mbps，`rxDiscarded=0`）
 
 - **目标**：解除当前 <30 Mbps 的三大软件/控制面限制。
 - **关键任务**（可拆为 1–2 个会话）：
@@ -109,4 +112,4 @@
 10. **环境与工作流注意点**：
    - **OneDrive 冲突**：`build.py build --vendor intel --config release` 后务必检查 `build/products/intel/release/` 是否出现 `all 2` 目录并先核对 SHA-256。
    - **严禁事项**：不执行 `sudo`、不自动改写 `/Volumes/OC` / EFI / NVRAM、不未经确认 push、不提交或输出任何私人 SSID/BSSID/MAC/原始日志。
-   - **标准离线验证**：每次改动前先写失败测试（Red-before-Green），完成后必跑 `python3 build.py test --vendor intel` 与 `python3 -B -m unittest tests/tools/test_diagnostics.py`。
+   - **标准离线验证**：每次改动前先写失败测试（Red-before-Green），完成后必跑并行化的 `python3 build.py test --vendor intel`（已涵盖 `tools` / `layers` / `core` / `corpus` / `rsn` 及全部 Intel Wi-Fi/BT 离线测试，无需改动无关 vendor 时不跑 MediaTek 全量测试）。

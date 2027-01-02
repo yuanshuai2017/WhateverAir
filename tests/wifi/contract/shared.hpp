@@ -667,6 +667,18 @@ template<class Backend> void descriptionContract() {
     assert(reply.version==1);
     for (unsigned i=0;i<sizeof reply.capabilities;++i)
         assert(reply.capabilities[i]==(i==3 ? 0x20 : i==4 ? discovery : i==5 ? 0xc0 : 0));
+    changed.enabled.ccmp128=true;
+    memset(&reply,0xff,sizeof reply);
+    capabilityMessage(reply,changed);
+    assert(reply.version==1 && reply.capabilities[0]==0x08 && reply.capabilities[1]==0x00);
+    changed.enabled.wpa2Personal=true;
+    memset(&reply,0xff,sizeof reply);
+    capabilityMessage(reply,changed);
+    // 25G332 Apple80211Associate2 requires CAP_TKIP (bit 1) alongside CAP_AES_CCM (bit 3) for WPA2-PSK
+    // mixed-mode (Pairwise CCMP + Group TKIP) while keeping CAP_WPA (bit 13) clear to reject WPA1-only APs.
+    assert(reply.version==1 && reply.capabilities[0]==0x0a && reply.capabilities[1]==0x40);
+    changed.enabled.wpa2Personal=false;
+    changed.enabled.ccmp128=false;
     changed.enabled.he=true;
     memset(&reply,0xff,sizeof reply);
     capabilityMessage(reply,changed);

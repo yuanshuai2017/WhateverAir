@@ -5,6 +5,7 @@
 // 2) WPA2-Personal CCMP-128 + WMM QoS: 4-way handshake -> PTK/GTK (with NO_TX) -> QoS TX (2-byte
 //    alignment pad + offload_assist + encryptDis cleared) -> hardware-decrypted CCMP RX (8-byte ExtIV
 //    parsing & stripping + PN replay rejection + bad MIC rejection) -> dynamic WMM contention update.
+#include "bridge/rsn.hpp"
 #include "targets/intel/machine.hpp"
 #include "targets/intel/station_build.hpp"
 #include <assert.h>
@@ -12,6 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+
+extern "C" {
+int wa_pmk(const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *);
+int wa_ptk(const uint8_t *, const uint8_t *, uint8_t *);
+int wa_mic(const uint8_t *, const uint8_t *, size_t, uint8_t *);
+int wa_unwrap(const uint8_t *, const uint8_t *, size_t, uint8_t *);
+int wa_schedule(uint32_t *, const uint8_t *, int);
+int wa_aes_encrypt(void *, const uint8_t *, uint8_t *);
+}
 
 using namespace wa;
 using namespace wa::intel::bz;
@@ -112,6 +122,8 @@ public:
     const uint8_t apBssid[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
     const uint8_t staMac[6] = {0x02, 0xbe, 0x20, 0x00, 0x00, 0x77};
     bool secureAp = false;
+    bool tkipGroupAp = false;
+    bool externalEapol = false;
     bool wmmAp = false;
     bool he80Ap = false;
     bool useBaNotifForQos = false;
@@ -150,11 +162,16 @@ public:
     bool initExtSeen = false;
     bool phyCfgSeen = false;
     bool mccUpdateSeen = false;
+    struct MccCapture { uint16_t mcc; uint8_t sourceId; };
+    std::vector<MccCapture> mccUpdates;
     bool txAntSeen = false;
+    bool btCfgSeen = false;
     bool socCfgSeen = false;
     bool rfhQueueSeen = false;
     bool scanCfgSeen = false;
     bool powerTableSeen = false;
+    unsigned macPowerCount = 0;
+    MacPowerCmd lastMacPower{};
     unsigned scdAddCount = 0;
     unsigned scdRemoveCount = 0;
     unsigned sta0FlushCount = 0;
@@ -172,6 +189,7 @@ public:
     bool hasPendingScan = false;
     ScanReqUmacV18 lastScanReq{};
     bool staMacAssoc = false;
+    bool link0Exists = false;
     uint32_t link0BoundPhy = 0xffffffffu;
     bool link0Active = false;
     unsigned linkModifyCount = 0;
@@ -486,18 +504,42 @@ public:
         f.insert(f.end(), rates, rates + sizeof(rates));
         f.push_back(3); f.push_back(1); f.push_back(channel);
         if (secureAp) {
-            // WPA2-Personal RSN IE (CCMP-128 group + pairwise, PSK AKM).
-            const uint8_t rsn[] = {
-                48, 20,
-                0x01, 0x00,                   // version 1
-                0x00, 0x0f, 0xac, 0x04,       // group CCMP-128
-                0x01, 0x00,                   // 1 pairwise
-                0x00, 0x0f, 0xac, 0x04,       // pairwise CCMP-128
-                0x01, 0x00,                   // 1 AKM
-                0x00, 0x0f, 0xac, 0x02,       // PSK
-                0x00, 0x00,                   // RSN caps
-            };
-            f.insert(f.end(), rsn, rsn + sizeof(rsn));
+            if (tkipGroupAp) {
+                // Mixed WPA/WPA2 router: RSN IE with Group TKIP, Pairwise [TKIP, CCMP], PSK + WPA1 IE.
+                const uint8_t rsn[] = {
+                    48, 24,
+                    0x01, 0x00,
+                    0x00, 0x0f, 0xac, 0x02,       // group TKIP
+                    0x02, 0x00,                   // 2 pairwise suites
+                    0x00, 0x0f, 0xac, 0x02,       // pairwise TKIP
+                    0x00, 0x0f, 0xac, 0x04,       // pairwise CCMP-128
+                    0x01, 0x00,                   // 1 AKM
+                    0x00, 0x0f, 0xac, 0x02,       // PSK
+                    0x00, 0x00,
+                };
+                const uint8_t wpa1[] = {
+                    221, 22,
+                    0x00, 0x50, 0xf2, 0x01, 0x01, 0x00,
+                    0x00, 0x50, 0xf2, 0x02,
+                    0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
+                    0x01, 0x00, 0x00, 0x50, 0xf2, 0x02,
+                };
+                f.insert(f.end(), rsn, rsn + sizeof(rsn));
+                f.insert(f.end(), wpa1, wpa1 + sizeof(wpa1));
+            } else {
+                // WPA2-Personal RSN IE (CCMP-128 group + pairwise, PSK AKM).
+                const uint8_t rsn[] = {
+                    48, 20,
+                    0x01, 0x00,                   // version 1
+                    0x00, 0x0f, 0xac, 0x04,       // group CCMP-128
+                    0x01, 0x00,                   // 1 pairwise
+                    0x00, 0x0f, 0xac, 0x04,       // pairwise CCMP-128
+                    0x01, 0x00,                   // 1 AKM
+                    0x00, 0x0f, 0xac, 0x02,       // PSK
+                    0x00, 0x00,                   // RSN caps
+                };
+                f.insert(f.end(), rsn, rsn + sizeof(rsn));
+            }
         }
         if (wmmAp) appendWmmParamIe(f, wmmCount, aifsnBe);
         if (he80Ap) appendHe80Ies(f, channel, uint8_t(channel + 6));
@@ -755,19 +797,19 @@ public:
                        cfg.eventTrigger == 0x382252afu);
                 phyCfgSeen = true;
                 if (assertOnPhyCfg) {
-                    // Populate UMAC & LMAC1 SRAM error tables and raise SW_ERR instead of responding.
-                    const uint32_t umac[9] = {
+                    // Populate full 15-dword UMAC & 9-dword LMAC1 SRAM error tables and raise SW_ERR.
+                    const uint32_t umac[15] = {
                         1u, 0x20000066u, 0x00c01122u, 0x00c03344u,
-                        0x00c05566u, 0x00c07788u, 0x11112222u, 0x33334444u, 0x55556666u
+                        0x00c05566u, 0x00c07788u, 0x11112222u, 0x33334444u, 0x55556666u,
+                        0x0000006eu, 0x00000001u, 0x00c10000u, 0x00c10040u,
+                        0x010d0042u, 0x00000081u
                     };
                     const uint32_t lmac[9] = {
                         2u, 0x0000107au, 0x00000ef3u, 0x00000000u,
                         0x002c280au, 0x002bb0d0u, 0x00000000u, 0xaaaa0001u, 0xbbbb0002u
                     };
-                    for (uint32_t i = 0; i < 9u; ++i) {
-                        setSram32(0x00254ae0u + i * 4u, umac[i]);
-                        setSram32(0x002f74a0u + i * 4u, lmac[i]);
-                    }
+                    for (uint32_t i = 0; i < 15u; ++i) setSram32(0x00254ae0u + i * 4u, umac[i]);
+                    for (uint32_t i = 0; i < 9u; ++i) setSram32(0x002f74a0u + i * 4u, lmac[i]);
                     // Verified on live BE200 (BZ) + Linux iwl-csr.h:637: SW_ERR is BIT(5), not BIT(25).
                     regs[csr::intStatus / 4] |= csr::intBitSwErrBz;
                     cmdReadPtr = (cmdReadPtr + 1u) & 0xffffu;
@@ -779,7 +821,10 @@ public:
                 MccUpdateCmd mcc{};
                 assert(wh.length == sizeof(mcc));
                 memcpy(&mcc, buf + sizeof(wh), sizeof(mcc));
-                assert(mcc.mcc == 0x5a5au && mcc.sourceId == 0x10u);
+                if (!mccUpdateSeen) {
+                    assert(mcc.mcc == 0x5a5au && mcc.sourceId == mcc_source::getCurrent);
+                }
+                mccUpdates.push_back({mcc.mcc, mcc.sourceId});
                 mccUpdateSeen = true;
             } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::txAntConfig) {
                 TxAntCfgCmd ant{};
@@ -787,10 +832,20 @@ public:
                 memcpy(&ant, buf + sizeof(wh), sizeof(ant));
                 assert(ant.valid == 3u);
                 txAntSeen = true;
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::btConfig) {
+                BtCoexCmd bt{};
+                assert(wh.length == sizeof(bt));
+                memcpy(&bt, buf + sizeof(wh), sizeof(bt));
+                assert(txAntSeen && !socCfgSeen &&
+                       "BT_CONFIG must follow TX_ANT_CONFIGURATION_CMD and precede SOC_CONFIGURATION_CMD (mld/fw.c:506)");
+                assert(bt.mode == bt_coex::modeNw &&
+                       bt.enabledModules == (bt_coex::mplutEnabled | bt_coex::highBandRet));
+                btCfgSeen = true;
             } else if (wh.groupId == mld_cmd::grpSystem && wh.cmd == mld_cmd::socConfig) {
                 SocConfigCmd soc{};
                 assert(wh.length == sizeof(soc));
                 memcpy(&soc, buf + sizeof(wh), sizeof(soc));
+                assert(btCfgSeen && "SOC_CONFIGURATION_CMD must follow BT_CONFIG");
                 assert(soc.flags == 3u && soc.latency == 12000u);
                 socCfgSeen = true;
             } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::rfhQueueConfig) {
@@ -808,6 +863,15 @@ public:
                 memcpy(&pwr, buf + sizeof(wh), sizeof(pwr));
                 assert(pwr.flags == 0u);
                 powerTableSeen = true;
+            } else if (wh.groupId == mld_cmd::grpLong && wh.cmd == mld_cmd::macPmPowerTable) {
+                MacPowerCmd pm{};
+                assert(wh.length == sizeof(pm));
+                memcpy(&pm, buf + sizeof(wh), sizeof(pm));
+                assert(link0Exists && "MAC_PM_POWER_TABLE must follow default LINK 0 creation (mld/mac80211.c:722)");
+                assert(pm.idAndColor == 0u && pm.flags == 0u && pm.keepAliveSeconds >= 25u &&
+                       pm.rxDataTimeout == 100000u && pm.txDataTimeout == 100000u);
+                lastMacPower = pm;
+                ++macPowerCount;
             } else if (wh.groupId == mld_cmd::grpMacConf && wh.cmd == mld_cmd::staConfig) {
                 StaCfgCmd sc{};
                 assert(wh.length == sizeof(sc));
@@ -854,6 +918,7 @@ public:
                 } else if (mc.action == uint32_t(CtxtAction::Modify)) {
                     staMacAssoc = (mc.client.isAssoc != 0);
                 } else if (mc.action == uint32_t(CtxtAction::Remove)) {
+                    assert(!link0Exists && "LINK 0 must be removed BEFORE MAC 0 removal (mld/mac80211.c:767)");
                     assert(mc.macType == 0 && mc.filterFlags == 0 &&
                            "MAC_CONFIG_CMD REMOVE must clear macType/filterFlags");
                     staMacAssoc = false;
@@ -864,10 +929,13 @@ public:
                 memcpy(&lc, buf + sizeof(wh), sizeof(lc));
                 assert(lc.shortSlot <= 1u && "LINK_CONFIG_CMD short_slot must be boolean 0/1");
                 if (lc.action == uint32_t(CtxtAction::Add)) {
+                    assert(!link0Exists && "Duplicate LINK_CONFIG_CMD ADD for LINK 0");
                     assert(lc.phyId == 0xffffffffu && lc.active == 0 && lc.modifyMask == 0);
+                    link0Exists = true;
                     link0BoundPhy = 0xffffffffu;
                     link0Active = false;
                 } else if (lc.action == uint32_t(CtxtAction::Modify)) {
+                    assert(link0Exists && "LINK_CONFIG_CMD MODIFY requires existing LINK 0");
                     if (!staMacAssoc) {
                         assert((lc.modifyMask & link_modify::beaconTiming) == 0 &&
                                "LINK_CONTEXT_MODIFY_BEACON_TIMING is forbidden before assoc");
@@ -909,7 +977,8 @@ public:
                         }
                     }
                 } else if (lc.action == uint32_t(CtxtAction::Remove)) {
-                    assert(!link0Active && lc.phyId == 0xffffffffu);
+                    assert(link0Exists && !link0Active && lc.phyId == 0xffffffffu);
+                    link0Exists = false;
                     link0BoundPhy = 0xffffffffu;
                 }
             } else if (wh.groupId == mld_cmd::grpDataPath && wh.cmd == mld_cmd::tlcConfig) {
@@ -927,6 +996,12 @@ public:
                 ScanReqUmacV18 req{};
                 memcpy(&req, buf + sizeof(wh), sizeof(req));
                 assert(req.uid < 4u && "SCAN_REQ_UMAC uid must be < IWL_MAX_UMAC_SCANS (4)");
+                assert(link0Exists &&
+                       "Default LINK 0 referenced by scanStartMacOrLinkId=0 must exist for every UMAC scan");
+                assert((req.scanParams.generalParams.flags & scan_flags_v2::ntfyIterComplete) == 0 &&
+                       "Regular UMAC scan must not set NTFY_ITER_COMPLETE");
+                assert(req.scanParams.generalParams.activeDwell[0] == 10u &&
+                       req.scanParams.generalParams.passiveDwell[0] == 110u);
                 ++scanReqCount;
                 lastScanReq = req;
                 const auto bcn = buildBeacon(36, secureAp ? "BE200WPA2" : "BE200Lab");
@@ -1052,10 +1127,10 @@ public:
                 if (wmmAp) appendWmmParamIe(resp, wmmCount);
                 if (he80Ap) appendHe80Ies(resp, 36, 42);
                 injectAirFrame(36, resp.data(), uint16_t(resp.size()), 130000u);
-                if (secureAp) injectEapolFromAp(1, 145000u);
+                if (secureAp && !externalEapol) injectEapolFromAp(1, 145000u);
             } else if ((fc0 == 0x08 || fc0 == 0x88) && dot11.size() >= mhBytes + 8) {
                 const bool isEapol = dot11[mhBytes + 6] == 0x88 && dot11[mhBytes + 7] == 0x8e;
-                if (isEapol && secureAp && dot11.size() >= mhBytes + 13) {
+                if (isEapol && secureAp && !externalEapol && dot11.size() >= mhBytes + 13) {
                     const uint8_t sentMsg = dot11[mhBytes + 12];
                     if (sentMsg == 2) injectEapolFromAp(3, 155000u);
                 } else if (!isEapol) {
@@ -1223,9 +1298,11 @@ void bootMachine(Machine &machine, SimBe200Air &pci, uint64_t &now) {
     assert(pci.pnvmKicked && pci.initExtSeen && pci.phyCfgSeen && machine.initCompleteObserved());
     assert(pci.reg(csr::intMask) == csr::intInitMaskBz && "Post-ALIVE must enable BZ CSR_INT_MASK");
     assert(pci.fhIntCleared && "MSI RX handler must clear CSR_FH_INT_STATUS");
-    assert(pci.mccUpdateSeen && pci.txAntSeen && pci.socCfgSeen && !pci.rfhQueueSeen &&
-           pci.scanCfgSeen && pci.powerTableSeen && machine.isReady());
-    assert(machine.mldState().hasMac() && pci.macAddCount == 1 && pci.macRemoveCount == 0);
+    assert(pci.mccUpdateSeen && pci.txAntSeen && pci.btCfgSeen && pci.socCfgSeen && !pci.rfhQueueSeen &&
+           pci.scanCfgSeen && pci.powerTableSeen && pci.macPowerCount == 1 && machine.isReady());
+    assert(machine.mldState().hasMac() && machine.mldState().hasLink() &&
+           !machine.mldState().hasActiveConnection() && pci.link0Exists &&
+           pci.macAddCount == 1 && pci.macRemoveCount == 0);
     assert(memcmp(machine.mldState().stationMac().bytes, pci.staMac, 6) == 0);
 }
 
@@ -1317,7 +1394,7 @@ void testOpenStationLifecycle() {
     assert(host.rxEth.size() == 1 && host.rxEth[0].size() == sizeof(eth));
     assert(memcmp(host.rxEth[0].data() + 14, "HelloBE200!", 11) == 0);
 
-    // 4. Leave AP: wait for Deauth TX + clear(); MAC 0 MUST remain resident!
+    // 4. Leave AP: wait for Deauth TX + clear(); MAC 0 and default inactive LINK 0 MUST remain resident!
     assert(machine.session.leave(Cause::Requested));
     assert(host.endedFlag);
     for (int i = 0; i < 6 && !machine.session.idle(); ++i) {
@@ -1325,21 +1402,36 @@ void testOpenStationLifecycle() {
         assert(machine.session.update(now));
     }
     assert(machine.session.idle() && !machine.session.online());
-    assert(machine.mldState().hasMac() && !machine.mldState().hasLink());
+    assert(machine.mldState().hasMac() && machine.mldState().hasLink() &&
+           !machine.mldState().hasActiveConnection() && pci.link0Exists);
     assert(pci.scdAddCount == 2 && pci.scdRemoveCount == 2 && pci.mgmtTxCount >= 3);
     assert(pci.macRemoveCount == 0 && "MAC 0 must remain resident after disconnect");
 
-    // 5. Private Wi-Fi Address rotation serializes MAC REMOVE then ADD with zero pending commands left.
+    // 4b. Unassociated post-disconnect scan runs cleanly with persistent default LINK 0!
+    host.scanDone = false;
+    host.scanResult = Result::Failed;
+    scan.deadlineUs = now + 2000000ULL;
+    assert(machine.session.scan(3, scan, now));
+    for (int i = 0; i < 6; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(host.scanDone && host.scanResult == Result::Complete && pci.link0Exists);
+
+    // 5. Private Wi-Fi Address rotation removes LINK 0 -> MAC 0, then re-adds MAC 0 -> LINK 0 -> MAC_PM_POWER_TABLE.
+    const unsigned pmBeforeRotate = pci.macPowerCount;
     const MacAddress rotated{{0x02, 0xbe, 0x20, 0x00, 0x00, 0x88}};
     assert(machine.session.localAddress(rotated));
-    assert(pci.macRemoveCount == 1 && pci.macAddCount == 2);
+    assert(pci.macRemoveCount == 1 && pci.macAddCount == 2 && pci.link0Exists &&
+           pci.macPowerCount == pmBeforeRotate + 1);
     assert(machine.mldState().stationMac() == rotated);
     assert(machine.cmdState().pending() == 0);
 
-    // 6. Full shutdown removes MAC 0, drains PCIe BEFORE closing PCI, issues BZ SW reset, frees DMA!
+    // 6. Full shutdown removes LINK 0 -> MAC 0, drains PCIe BEFORE closing PCI, issues BZ SW reset, frees DMA!
     assert(machine.shutdown(Cause::Requested));
     assert(xfer.drainedWhileOpen && "io->drained() must run while IOPCIDevice is still open");
-    assert(!machine.mldState().hasMac() && pci.macRemoveCount == 2);
+    assert(!machine.mldState().hasMac() && !machine.mldState().hasLink() && !pci.link0Exists &&
+           pci.macRemoveCount == 2);
     assert(pci.swResetSeen && dma.liveCount() == 0);
 }
 
@@ -1542,13 +1634,106 @@ void testFwAssertCapture() {
     const auto &fw = machine.fwError();
     assert(fw.umacErrValid == 1u && fw.umacErrId == 0x20000066u &&
            fw.umacBlink1 == 0x00c01122u && fw.umacBlink2 == 0x00c03344u &&
+           fw.umacIlink2 == 0x00c07788u &&
            fw.umacData1 == 0x11112222u && fw.umacData2 == 0x33334444u &&
-           fw.umacData3 == 0x55556666u);
+           fw.umacData3 == 0x55556666u &&
+           fw.umacCmdHeader == 0x010d0042u && fw.umacNicIsrPref == 0x00000081u);
     assert(fw.lmacErrValid == 2u && fw.lmacErrId == 0x0000107au &&
            fw.lmacHwStatus0 == 0x00000ef3u && fw.lmacBlink2 == 0x002c280au &&
            fw.lmacData1 == 0xaaaa0001u && fw.lmacData2 == 0xbbbb0002u);
 
     assert(machine.shutdown(Cause::Hardware));
+    assert(dma.liveCount() == 0);
+}
+
+void testMccChubLarUpdate() {
+    SimDma dma;
+    SimBe200Air pci(dma);
+    pci.deferScanComplete = true;
+    RadioState radio(makeTestRegion());
+    Control core{};
+    assert(core.apply(Step::Init, 1));
+    Counters counters{};
+    SimHost host;
+    NullAuth auth;
+    Machine machine(pci, dma, radio, core, counters, host, auth);
+
+    uint64_t now = 8000000ULL;
+    bootMachine(machine, pci, now);
+    assert(pci.mccUpdates.size() == 1 && pci.mccUpdates[0].mcc == 0x5a5au &&
+           pci.mccUpdates[0].sourceId == mcc_source::getCurrent);
+
+    // 1. Start unassociated scan and deliver MCC_CHUB_UPDATE_CMD ('CN', MCC_SOURCE_WIFI) mid-scan:
+    //    Machine MUST latch it without sending MCC_UPDATE_CMD during the active scan!
+    ScanPlan scan{};
+    scan.method = ScanMethod::Active;
+    scan.specified = 1;
+    scan.channels[36] = 2;
+    scan.deadlineUs = now + 2000000ULL;
+    assert(machine.session.scan(50, scan, now));
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(pci.hasPendingScan && machine.scanState().isRunning());
+
+    MccChubNotif cnNotif{uint16_t((uint16_t('C') << 8) | uint16_t('N')), mcc_source::wifi, 0};
+    pci.injectRx(mld_cmd::grpLegacy, mld_cmd::mccChubUpdateNotif, 0, seqRxNotificationBit,
+                 reinterpret_cast<const uint8_t *>(&cnNotif), sizeof(cnNotif));
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(pci.mccUpdates.size() == 1 &&
+           "MCC_UPDATE_CMD must be deferred while a UMAC scan is actively running");
+
+    // 2. Complete scan -> Machine sends deferred MCC_UPDATE_CMD('CN', MCC_SOURCE_WIFI) cleanly!
+    pci.completeDeferredScan(scan_complete_status::completed);
+    for (int i = 0; i < 4 && pci.mccUpdates.size() < 2; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(host.scanDone && host.scanResult == Result::Complete);
+    assert(pci.mccUpdates.size() == 2 && pci.mccUpdates[1].mcc == 0x434eu &&
+           pci.mccUpdates[1].sourceId == mcc_source::wifi);
+
+    // 3. Join Open AP -> while associated, MCC_SOURCE_WIFI update MUST be ignored (linux_mcc.c:267),
+    //    while non-Wi-Fi source (e.g. MCC_SOURCE_ME = 1) is still applied!
+    pci.deferScanComplete = false;
+    Join join{};
+    memcpy(join.name, "BE200Lab", 8);
+    join.length = 8;
+    join.protection = Protection::Open;
+    assert(machine.session.join(51, join, now));
+    bool sentPostAssocBeacon = false;
+    for (int i = 0; i < 12 && !host.joinedFlag; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+        if (machine.mldState().isAssociated() && !sentPostAssocBeacon) {
+            const auto bcn = pci.buildBeacon(36, "BE200Lab");
+            pci.injectAirFrame(36, bcn.data(), uint16_t(bcn.size()), 140000u);
+            sentPostAssocBeacon = true;
+        }
+    }
+    assert(host.joinedFlag && machine.mldState().isAssociated());
+
+    MccChubNotif jpWifi{uint16_t((uint16_t('J') << 8) | uint16_t('P')), mcc_source::wifi, 0};
+    pci.injectRx(mld_cmd::grpLegacy, mld_cmd::mccChubUpdateNotif, 0, seqRxNotificationBit,
+                 reinterpret_cast<const uint8_t *>(&jpWifi), sizeof(jpWifi));
+    for (int i = 0; i < 4; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(pci.mccUpdates.size() == 2 &&
+           "Associated STA must ignore MCC_SOURCE_WIFI MCC_CHUB_UPDATE_CMD (mld/mcc.c:267)");
+
+    MccChubNotif jpMe{uint16_t((uint16_t('J') << 8) | uint16_t('P')), 1u, 0};
+    pci.injectRx(mld_cmd::grpLegacy, mld_cmd::mccChubUpdateNotif, 0, seqRxNotificationBit,
+                 reinterpret_cast<const uint8_t *>(&jpMe), sizeof(jpMe));
+    for (int i = 0; i < 4 && pci.mccUpdates.size() < 3; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(pci.mccUpdates.size() == 3 && pci.mccUpdates[2].mcc == 0x4a50u &&
+           pci.mccUpdates[2].sourceId == 1u);
+
+    assert(machine.shutdown(Cause::Requested));
     assert(dma.liveCount() == 0);
 }
 
@@ -2141,15 +2326,647 @@ void testStationBlockAckRxRingAndRates() {
     assert(dma.liveCount() == 0);
 }
 
+// Independent AP-side RFC 3394 AES-128 Key Wrap & IEEE 802.11i TKIP seal for testing real Personal
+// (security.rs + rsn.rs + tkip.rs) through BE200 decodeRxMpdu -> Machine -> Client -> SimHost.
+namespace tkip_ref {
+
+std::vector<uint8_t> aesWrap128(const uint8_t kek[16], const uint8_t *plain, size_t nBytes) {
+    assert(nBytes >= 16 && (nBytes % 8) == 0);
+    const size_t n = nBytes / 8;
+    uint32_t rk[61]{};
+    const int rounds = wa_schedule(rk, kek, 128);
+    assert(rounds == 10);
+    rk[60] = uint32_t(rounds);
+
+    std::vector<uint8_t> out(nBytes + 8, 0);
+    uint8_t a[8] = {0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6};
+    memcpy(out.data() + 8, plain, nBytes);
+    for (size_t j = 0; j < 6; ++j) {
+        for (size_t i = 1; i <= n; ++i) {
+            uint8_t block[16], enc[16];
+            memcpy(block, a, 8);
+            memcpy(block + 8, out.data() + 8 * i, 8);
+            assert(wa_aes_encrypt(rk, block, enc) == 0);
+            memcpy(a, enc, 8);
+            const uint64_t t = uint64_t(n * j + i);
+            for (int k = 0; k < 8; ++k) a[7 - k] ^= uint8_t((t >> (8 * k)) & 0xffu);
+            memcpy(out.data() + 8 * i, enc + 8, 8);
+        }
+    }
+    memcpy(out.data(), a, 8);
+    return out;
+}
+
+uint16_t tkipSbox(uint8_t x) {
+    // Derive IEEE 802.11-2020 Table 12-4 Sbox[x] directly in GF(2^8) from AES S-box formula
+    // (independent of the lookup table in wifi/protocols/wifi/tkip.rs).
+    auto gfMul = [](uint8_t a, uint8_t b) {
+        uint8_t p = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (b & 1) p ^= a;
+            const bool hi = (a & 0x80) != 0;
+            a = uint8_t(a << 1);
+            if (hi) a ^= 0x1b;
+            b >>= 1;
+        }
+        return p;
+    };
+    uint8_t inv = 0;
+    if (x) {
+        uint8_t cur = 1;
+        for (int e = 0; e < 254; ++e) cur = gfMul(cur, x);
+        inv = cur;
+    }
+    auto rot8 = [](uint8_t v, unsigned n) -> uint8_t { return uint8_t((v << n) | (v >> (8 - n))); };
+    const uint8_t s = uint8_t(inv ^ rot8(inv, 1) ^ rot8(inv, 2) ^ rot8(inv, 3) ^ rot8(inv, 4) ^ 0x63u);
+    const uint8_t s2 = gfMul(s, 2);
+    return uint16_t((uint16_t(s2) << 8) | uint8_t(s2 ^ s));
+}
+
+uint16_t tkipS(uint16_t v) {
+    const uint16_t hi = tkipSbox(uint8_t(v >> 8));
+    return uint16_t(tkipSbox(uint8_t(v & 0xff)) ^ uint16_t((hi << 8) | (hi >> 8)));
+}
+
+void michaelMic(const uint8_t key[8], const uint8_t da[6], const uint8_t sa[6], uint8_t prio,
+                const uint8_t *data, size_t len, uint8_t out[8]) {
+    auto le32 = [](const uint8_t *p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+    auto rotl = [](uint32_t v, unsigned n) { return (v << n) | (v >> (32 - n)); };
+    auto rotr = [](uint32_t v, unsigned n) { return (v >> n) | (v << (32 - n)); };
+    auto block = [&](uint32_t &l, uint32_t &r) {
+        r ^= rotl(l, 17); l += r;
+        r ^= ((l & 0x00ff00ffu) << 8) | ((l & 0xff00ff00u) >> 8); l += r;
+        r ^= rotl(l, 3); l += r;
+        r ^= rotr(l, 2); l += r;
+    };
+    uint32_t l = le32(key), r = le32(key + 4);
+    std::vector<uint8_t> msg;
+    msg.insert(msg.end(), da, da + 6);
+    msg.insert(msg.end(), sa, sa + 6);
+    msg.push_back(prio);
+    msg.insert(msg.end(), 3, 0);
+    msg.insert(msg.end(), data, data + len);
+    msg.push_back(0x5a);
+    while (msg.size() % 4 != 0) msg.push_back(0);
+    msg.insert(msg.end(), 4, 0);
+    for (size_t i = 0; i < msg.size(); i += 4) {
+        l ^= le32(msg.data() + i);
+        block(l, r);
+    }
+    for (int i = 0; i < 4; ++i) {
+        out[i] = uint8_t(l >> (8 * i));
+        out[4 + i] = uint8_t(r >> (8 * i));
+    }
+}
+
+uint32_t crc32(const uint8_t *p, size_t n) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) c = (c & 1u) ? ((c >> 1) ^ 0xedb88320u) : (c >> 1);
+    }
+    return ~c;
+}
+
+std::vector<uint8_t> sealFrame(const uint8_t gtk32[32], const std::vector<uint8_t> &plain,
+                               size_t hdrLen, uint64_t tsc, uint8_t keyId,
+                               bool corruptMicBeforeIcv = false, bool wrongMicOffset = false) {
+    assert(plain.size() >= hdrLen + 8 && (plain[1] & 0x47u) == 0x42u);
+    const uint8_t prio = (plain[0] == 0x88u) ? uint8_t(plain[24] & 0x0fu) : 0u;
+    const uint8_t *da = plain.data() + 4;
+    const uint8_t *ta = plain.data() + 10;
+    const uint8_t *sa = plain.data() + 16;
+    const uint8_t *msdu = plain.data() + hdrLen;
+    const size_t msduLen = plain.size() - hdrLen;
+
+    uint8_t mic[8]{};
+    michaelMic(gtk32 + (wrongMicOffset ? 24 : 16), da, sa, prio, msdu, msduLen, mic);
+    if (corruptMicBeforeIcv) mic[7] ^= 0x01u;
+
+    // Phase 1
+    auto le16 = [](const uint8_t *p) { return uint16_t(p[0] | (uint16_t(p[1]) << 8)); };
+    const uint16_t iv16 = uint16_t(tsc & 0xffffu);
+    const uint32_t iv32 = uint32_t((tsc >> 16) & 0xffffffffu);
+    uint16_t ttak[5] = {
+        uint16_t(iv32 & 0xffffu), uint16_t(iv32 >> 16),
+        le16(ta), le16(ta + 2), le16(ta + 4)
+    };
+    for (uint16_t i = 0; i < 8; ++i) {
+        const size_t j = 2 * (i & 1u);
+        ttak[0] = uint16_t(ttak[0] + tkipS(uint16_t(ttak[4] ^ le16(gtk32 + j))));
+        ttak[1] = uint16_t(ttak[1] + tkipS(uint16_t(ttak[0] ^ le16(gtk32 + 4 + j))));
+        ttak[2] = uint16_t(ttak[2] + tkipS(uint16_t(ttak[1] ^ le16(gtk32 + 8 + j))));
+        ttak[3] = uint16_t(ttak[3] + tkipS(uint16_t(ttak[2] ^ le16(gtk32 + 12 + j))));
+        ttak[4] = uint16_t(ttak[4] + tkipS(uint16_t(ttak[3] ^ le16(gtk32 + j))) + i);
+    }
+    // Phase 2
+    auto ror16 = [](uint16_t v) -> uint16_t { return uint16_t((v >> 1) | (v << 15)); };
+    uint16_t ppk[6] = {ttak[0], ttak[1], ttak[2], ttak[3], ttak[4], uint16_t(ttak[4] + iv16)};
+    ppk[0] = uint16_t(ppk[0] + tkipS(uint16_t(ppk[5] ^ le16(gtk32 + 0))));
+    ppk[1] = uint16_t(ppk[1] + tkipS(uint16_t(ppk[0] ^ le16(gtk32 + 2))));
+    ppk[2] = uint16_t(ppk[2] + tkipS(uint16_t(ppk[1] ^ le16(gtk32 + 4))));
+    ppk[3] = uint16_t(ppk[3] + tkipS(uint16_t(ppk[2] ^ le16(gtk32 + 6))));
+    ppk[4] = uint16_t(ppk[4] + tkipS(uint16_t(ppk[3] ^ le16(gtk32 + 8))));
+    ppk[5] = uint16_t(ppk[5] + tkipS(uint16_t(ppk[4] ^ le16(gtk32 + 10))));
+    ppk[0] = uint16_t(ppk[0] + ror16(uint16_t(ppk[5] ^ le16(gtk32 + 12))));
+    ppk[1] = uint16_t(ppk[1] + ror16(uint16_t(ppk[0] ^ le16(gtk32 + 14))));
+    ppk[2] = uint16_t(ppk[2] + ror16(ppk[1]));
+    ppk[3] = uint16_t(ppk[3] + ror16(ppk[2]));
+    ppk[4] = uint16_t(ppk[4] + ror16(ppk[3]));
+    ppk[5] = uint16_t(ppk[5] + ror16(ppk[4]));
+
+    uint8_t rc4key[16]{};
+    rc4key[0] = uint8_t(iv16 >> 8);
+    rc4key[1] = uint8_t((rc4key[0] | 0x20u) & 0x7fu);
+    rc4key[2] = uint8_t(iv16 & 0xffu);
+    rc4key[3] = uint8_t(((ppk[5] ^ le16(gtk32)) >> 1) & 0xffu);
+    for (int i = 0; i < 6; ++i) {
+        rc4key[4 + 2 * i] = uint8_t(ppk[i] & 0xffu);
+        rc4key[5 + 2 * i] = uint8_t(ppk[i] >> 8);
+    }
+
+    std::vector<uint8_t> body;
+    body.insert(body.end(), msdu, msdu + msduLen);
+    body.insert(body.end(), mic, mic + 8);
+    const uint32_t icv = crc32(body.data(), body.size());
+    for (int i = 0; i < 4; ++i) body.push_back(uint8_t(icv >> (8 * i)));
+
+    // RC4 encrypt body
+    uint8_t S[256];
+    for (int i = 0; i < 256; ++i) S[i] = uint8_t(i);
+    uint8_t j = 0;
+    for (int i = 0; i < 256; ++i) {
+        j = uint8_t(j + S[i] + rc4key[i & 15]);
+        uint8_t t = S[i]; S[i] = S[j]; S[j] = t;
+    }
+    uint8_t ii = 0; j = 0;
+    for (auto &b : body) {
+        ii = uint8_t(ii + 1);
+        j = uint8_t(j + S[ii]);
+        uint8_t t = S[ii]; S[ii] = S[j]; S[j] = t;
+        b ^= S[uint8_t(S[ii] + S[j])];
+    }
+
+    std::vector<uint8_t> out;
+    out.insert(out.end(), plain.begin(), plain.begin() + hdrLen);
+    out.push_back(rc4key[0]);
+    out.push_back(rc4key[1]);
+    out.push_back(rc4key[2]);
+    out.push_back(uint8_t(((keyId & 3u) << 6) | 0x20u));
+    out.push_back(uint8_t(iv32 & 0xffu));
+    out.push_back(uint8_t((iv32 >> 8) & 0xffu));
+    out.push_back(uint8_t((iv32 >> 16) & 0xffu));
+    out.push_back(uint8_t((iv32 >> 24) & 0xffu));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+} // namespace tkip_ref
+
+void testPersonalTkipGroupAndCryptoVectors() {
+    // 1. Cross-check IEEE 802.11-2012 M.6.3 Michael MIC verbatim from hostap/wlantest/test_vectors.c.
+    {
+        const uint8_t tk32[32] = {
+            0x12,0x34,0x56,0x78,0x90,0x12,0x34,0x56, 0x78,0x90,0x12,0x34,0x56,0x78,0x90,0x12,
+            0x34,0x56,0x78,0x90,0x12,0x34,0x56,0x78, 0x90,0x12,0x34,0x56,0x78,0x90,0x12,0x34
+        };
+        const uint8_t da[6] = {0x02,0x03,0x04,0x05,0x06,0x08};
+        const uint8_t sa[6] = {0x02,0x03,0x04,0x05,0x06,0x07};
+        const uint8_t msdu[] = {
+            0xaa,0xaa,0x03,0x00,0x00,0x00,0x08,0x00,
+            0x45,0x00,0x00,0x54,0x00,0x00,0x40,0x00, 0x40,0x01,0xa5,0x55,0xc0,0xa8,0x0a,0x02,
+            0xc0,0xa8,0x0a,0x01,0x08,0x00,0x3a,0xb0, 0x00,0x00,0x00,0x00,0xcd,0x4c,0x05,0x00,
+            0x00,0x00,0x00,0x00,0x08,0x09,0x0a,0x0b, 0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,
+            0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b, 0x1c,0x1d,0x1e,0x1f,0x20,0x21,0x22,0x23,
+            0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b, 0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,
+            0x34,0x35,0x36,0x37
+        };
+        const uint8_t expectedMic[8] = {0x68,0x81,0xa3,0xf3,0xd6,0x48,0xd0,0x3c};
+        uint8_t gotMic[8]{};
+        tkip_ref::michaelMic(tk32 + 16, da, sa, 0, msdu, sizeof(msdu), gotMic);
+        assert(memcmp(gotMic, expectedMic, 8) == 0);
+    }
+
+    // 2. End-to-end BE200 Station with REAL Personal (security.rs + rsn.rs + tkip.rs) joining a
+    //    WPA/WPA2 mixed-mode AP (Group TKIP + Pairwise [TKIP, CCMP] + WPA1 IE + WMM + HE80).
+    SimDma dma;
+    SimBe200Air pci(dma);
+    pci.secureAp = true;
+    pci.tkipGroupAp = true;
+    pci.externalEapol = true;
+    pci.wmmAp = true;
+    pci.he80Ap = true;
+    pci.useBaNotifForQos = true;
+    RadioState radio(makeTestRegion());
+    Control core{};
+    assert(core.apply(Step::Init, 1));
+    Counters counters{};
+    SimHost host;
+    Personal auth;
+    Machine machine(pci, dma, radio, core, counters, host, auth);
+    machine.session.mode = StationMode::He80;
+
+    uint64_t now = 7000000ULL;
+    bootMachine(machine, pci, now);
+
+    // Scan & discover the mixed-mode AP.
+    ScanPlan scan{};
+    scan.method = ScanMethod::Active;
+    scan.specified = 1;
+    scan.channels[36] = 2;
+    scan.deadlineUs = now + 2000000ULL;
+    assert(machine.session.scan(40, scan, now));
+    for (int i = 0; i < 6; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(host.foundCount >= 1 && host.scanDone);
+
+    const char *pass = "HomeRouterMixedPass!";
+    const char *ssid = "BE200WPA2";
+    uint8_t pmk[32]{};
+    assert(wa_pmk(reinterpret_cast<const uint8_t *>(pass), strlen(pass),
+                  reinterpret_cast<const uint8_t *>(ssid), strlen(ssid), pmk) == 0);
+
+    Join join{};
+    memcpy(join.name, ssid, strlen(ssid));
+    join.length = uint8_t(strlen(ssid));
+    join.protection = Protection::Personal;
+    join.secret.form = Secret::Passphrase;
+    join.secret.size = uint8_t(strlen(pass));
+    memcpy(join.secret.data, pass, strlen(pass));
+    assert(machine.session.join(41, join, now));
+
+    // Advance until AssocReq is transmitted and AssocResp binds the station.
+    for (int i = 0; i < 12 && !machine.mldState().isAssociated(); ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(machine.mldState().isAssociated());
+
+    // Verify AssocReq carries CLIENT_RSN_TKIP_GROUP (group cipher = TKIP 0x02, pairwise = CCMP 0x04).
+    const uint8_t expectedClientRsn[22] = {
+        48,20, 1,0, 0,15,172,2, 1,0, 0,15,172,4, 1,0, 0,15,172,2, 0,0
+    };
+    bool sawTkipAssocRsn = false;
+    for (const auto &tx : pci.txFrames) {
+        if (!tx.dot11.empty() && tx.dot11[0] == 0x00) {
+            for (size_t off = 28; off + 22 <= tx.dot11.size(); ++off) {
+                if (memcmp(tx.dot11.data() + off, expectedClientRsn, 22) == 0) sawTkipAssocRsn = true;
+            }
+        }
+    }
+    assert(sawTkipAssocRsn && "AssocReq must echo Group TKIP + Pairwise CCMP RSN IE");
+
+    // Post-association beacon satisfies Beacon confirmation.
+    const auto bcn = pci.buildBeacon(36, ssid);
+    pci.injectAirFrame(36, bcn.data(), uint16_t(bcn.size()), 140000u);
+
+    auto injectApEapol = [&](const std::vector<uint8_t> &eapol, bool encrypted, uint64_t pn, uint32_t gp2) {
+        std::vector<uint8_t> f(32 + eapol.size(), 0);
+        f[0] = 0x08;
+        f[1] = encrypted ? 0x42 : 0x02;
+        memcpy(f.data() + 4, pci.staMac, 6);
+        memcpy(f.data() + 10, pci.apBssid, 6);
+        memcpy(f.data() + 16, pci.apBssid, 6);
+        const uint8_t snap[8] = {0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e};
+        memcpy(f.data() + 24, snap, 8);
+        memcpy(f.data() + 32, eapol.data(), eapol.size());
+        if (encrypted) {
+            const auto ccmp = SimBe200Air::wrapCcmpExtIv(f, pn, 0, true);
+            pci.injectAirFrame(36, ccmp.data(), uint16_t(ccmp.size()), gp2,
+                               rx_status::secCcm | rx_status::decrypted | rx_status::micOk | rx_status::icvOk);
+        } else {
+            pci.injectAirFrame(36, f.data(), uint16_t(f.size()), gp2, rx_status::secNone);
+        }
+    };
+
+    auto findLastEapolTx = [&]() -> std::vector<uint8_t> {
+        for (size_t i = pci.txFrames.size(); i > 0; --i) {
+            const auto &f = pci.txFrames[i - 1].dot11;
+            const size_t mh = (f[0] == 0x88) ? 26u : 24u;
+            if (f.size() > mh + 8 && f[mh + 6] == 0x88 && f[mh + 7] == 0x8e) {
+                return std::vector<uint8_t>(f.begin() + mh + 8, f.end());
+            }
+        }
+        return {};
+    };
+
+    // EAPOL M1 (replay=1, key_length=16, ANonce).
+    uint8_t anonce[32];
+    for (int i = 0; i < 32; ++i) anonce[i] = uint8_t(0xa0 + i);
+    std::vector<uint8_t> m1(99, 0);
+    m1[0] = 2; m1[1] = 3; m1[3] = 95; m1[4] = 2;
+    m1[5] = 0x00; m1[6] = 0x8a; // FIRST
+    m1[8] = 16;                 // Pairwise CCMP key length
+    m1[16] = 1;                 // Replay counter 1
+    memcpy(m1.data() + 17, anonce, 32);
+    const size_t txBeforeM1 = pci.txFrames.size();
+    injectApEapol(m1, false, 0, 150000u);
+    for (int i = 0; i < 6 && pci.txFrames.size() == txBeforeM1; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    const auto m2 = findLastEapolTx();
+    assert(m2.size() == 121 && m2[98] == 22 &&
+           memcmp(m2.data() + 99, expectedClientRsn, 22) == 0 &&
+           "EAPOL M2 must echo Group TKIP + Pairwise CCMP RSN IE");
+
+    // Derive AP-side PTK from M2 SNonce and verify M2 MIC!
+    uint8_t snonce[32];
+    memcpy(snonce, m2.data() + 17, 32);
+    uint8_t ctx[76]{};
+    const bool staFirst = memcmp(pci.staMac, pci.apBssid, 6) < 0;
+    memcpy(ctx + 0, staFirst ? pci.staMac : pci.apBssid, 6);
+    memcpy(ctx + 6, staFirst ? pci.apBssid : pci.staMac, 6);
+    const bool snFirst = memcmp(snonce, anonce, 32) < 0;
+    memcpy(ctx + 12, snFirst ? snonce : anonce, 32);
+    memcpy(ctx + 44, snFirst ? anonce : snonce, 32);
+    uint8_t ptk[48]{};
+    assert(wa_ptk(pmk, ctx, ptk) == 0);
+    uint8_t m2Mic[16]{};
+    assert(wa_mic(ptk, m2.data(), m2.size(), m2Mic) == 0);
+    assert(memcmp(m2Mic, m2.data() + 81, 16) == 0 && "EAPOL M2 HMAC-SHA1-128 MIC mismatch");
+
+    // Build EAPOL M3 with AP RSN IE + WPA1 Vendor IE + 40-byte TKIP GTK KDE (slot 1, floor=5).
+    const uint8_t apRsn[26] = {
+        48,24, 1,0, 0,15,172,2, 2,0, 0,15,172,2, 0,15,172,4, 1,0, 0,15,172,2, 0,0
+    };
+    const uint8_t apWpa1[24] = {
+        221,22, 0,80,242,1, 1,0, 0,80,242,2, 1,0, 0,80,242,2, 1,0, 0,80,242,2
+    };
+    uint8_t gtk1[32];
+    for (int i = 0; i < 32; ++i) gtk1[i] = uint8_t(0x31 + i);
+    std::vector<uint8_t> m3KeyData;
+    m3KeyData.insert(m3KeyData.end(), apRsn, apRsn + sizeof(apRsn));
+    m3KeyData.insert(m3KeyData.end(), apWpa1, apWpa1 + sizeof(apWpa1));
+    const uint8_t gtkKdeHdr[8] = {221, 38, 0, 15, 172, 1, 1, 0}; // slot 1, 32-byte TKIP GTK
+    m3KeyData.insert(m3KeyData.end(), gtkKdeHdr, gtkKdeHdr + 8);
+    m3KeyData.insert(m3KeyData.end(), gtk1, gtk1 + 32);
+    if (m3KeyData.size() % 8 != 0) {
+        m3KeyData.push_back(0xdd);
+        while (m3KeyData.size() % 8 != 0) m3KeyData.push_back(0x00);
+    }
+    const auto wrappedM3 = tkip_ref::aesWrap128(ptk + 16, m3KeyData.data(), m3KeyData.size());
+    std::vector<uint8_t> m3(99 + wrappedM3.size(), 0);
+    m3[0] = 2; m3[1] = 3;
+    const uint16_t m3Len = uint16_t(m3.size() - 4);
+    m3[2] = uint8_t(m3Len >> 8); m3[3] = uint8_t(m3Len & 0xff);
+    m3[4] = 2; m3[5] = 0x13; m3[6] = 0xca; // THIRD
+    m3[8] = 16;
+    m3[16] = 2; // Replay counter 2
+    memcpy(m3.data() + 17, anonce, 32);
+    m3[65] = 5; // Key RSC floor = 5
+    m3[97] = uint8_t(wrappedM3.size() >> 8); m3[98] = uint8_t(wrappedM3.size() & 0xff);
+    memcpy(m3.data() + 99, wrappedM3.data(), wrappedM3.size());
+    uint8_t m3Mic[16]{};
+    assert(wa_mic(ptk, m3.data(), m3.size(), m3Mic) == 0);
+    memcpy(m3.data() + 81, m3Mic, 16);
+
+    injectApEapol(m3, false, 0, 155000u);
+    for (int i = 0; i < 12 && !host.joinedFlag; ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(host.joinedFlag && machine.session.online());
+    const auto m4 = findLastEapolTx();
+    assert(m4.size() == 99);
+    uint8_t m4Mic[16]{};
+    assert(wa_mic(ptk, m4.data(), m4.size(), m4Mic) == 0);
+    assert(memcmp(m4Mic, m4.data() + 81, 16) == 0 && "EAPOL M4 MIC mismatch");
+
+    // CRITICAL: BE200 hardware MUST receive ONLY the 16-byte CCMP PTK (slot 0), NEVER a TKIP GTK!
+    assert(pci.secKeys.size() == 1 &&
+           pci.secKeys[0].action == uint32_t(CtxtAction::Add) &&
+           pci.secKeys[0].keyId == 0 &&
+           pci.secKeys[0].keyFlags == sec_key_flags::cipherCcmp &&
+           memcmp(pci.secKeys[0].key, ptk + 32, 16) == 0 &&
+           "TKIP GTK must stay software-only; only CCMP PTK may be sent to BE200 SEC_KEY_CMD");
+
+    // 3. Unicast HE80 QoS TX/RX still uses hardware CCMP-128 cleanly!
+    const uint8_t peerEth[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};
+    uint8_t uniEth[60]{};
+    memcpy(uniEth, peerEth, 6);
+    memcpy(uniEth + 6, pci.staMac, 6);
+    uniEth[12] = 0x08; uniEth[13] = 0x00;
+    memcpy(uniEth + 14, "UNI_CCMP!!", 10);
+    assert(machine.session.send({machine.session.station().id(), {}}, now, uniEth, sizeof(uniEth)) == Offer::Queued);
+    for (int i = 0; i < 6 && host.rxEth.empty(); ++i) {
+        now += 5000;
+        assert(machine.session.update(now));
+    }
+    assert(host.rxEth.size() == 1 && memcmp(host.rxEth[0].data() + 14, "UNI_CCMP!!", 10) == 0);
+
+    // Helper to build a FromDS multicast 802.11 plaintext frame.
+    auto makeMcastPlain = [&](const uint8_t da[6], uint16_t etherType, const std::vector<uint8_t> &payload,
+                              bool qos, uint8_t tid, bool htc) {
+        const size_t hdrLen = qos ? (htc ? 30u : 26u) : 24u;
+        std::vector<uint8_t> p(hdrLen + 8 + payload.size(), 0);
+        p[0] = qos ? 0x88u : 0x08u;
+        p[1] = uint8_t(0x42u | (htc ? 0x80u : 0x00u));
+        memcpy(p.data() + 4, da, 6);
+        memcpy(p.data() + 10, pci.apBssid, 6);
+        memcpy(p.data() + 16, peerEth, 6);
+        if (qos) p[24] = tid;
+        if (htc) { p[26] = 1; p[27] = 2; p[28] = 3; p[29] = 4; }
+        const uint8_t snap[8] = {0xaa, 0xaa, 0x03, 0, 0, 0, uint8_t(etherType >> 8), uint8_t(etherType & 0xff)};
+        memcpy(p.data() + hdrLen, snap, 8);
+        memcpy(p.data() + hdrLen + 8, payload.data(), payload.size());
+        return p;
+    };
+    const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const uint8_t mcast[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb};
+    const std::vector<uint8_t> arpBody(28, 0x42);
+
+    // 4a. Non-QoS broadcast ARP encrypted with TKIP GTK slot 1, tsc=6 (> floor=5), SEC_NONE -> DELIVERED!
+    host.rxEth.clear();
+    const auto arpPlain = makeMcastPlain(bcast, 0x0806, arpBody, false, 0, false);
+    const auto arpTkip6 = tkip_ref::sealFrame(gtk1, arpPlain, 24, 6, 1);
+    pci.injectAirFrame(36, arpTkip6.data(), uint16_t(arpTkip6.size()), 170000u, rx_status::secNone, true, false);
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 1 && host.rxEth[0].size() == 14 + arpBody.size() &&
+           memcmp(host.rxEth[0].data(), bcast, 6) == 0 &&
+           memcmp(host.rxEth[0].data() + 6, peerEth, 6) == 0 &&
+           host.rxEth[0][12] == 0x08 && host.rxEth[0][13] == 0x06 &&
+           memcmp(host.rxEth[0].data() + 14, arpBody.data(), arpBody.size()) == 0);
+
+    // 4b. QoS (TID=3) multicast IPv4 with SEC_UNKNOWN + MFLG2_PAD (2-byte pad after 26B hdr) -> DELIVERED!
+    const std::vector<uint8_t> mdnsBody = {'M','D','N','S','_','T','K','I','P','!'};
+    const auto qosPlain = makeMcastPlain(mcast, 0x0800, mdnsBody, true, 3, false);
+    const auto qosTkip7 = tkip_ref::sealFrame(gtk1, qosPlain, 26, 7, 1);
+    pci.injectAirFrame(36, qosTkip7.data(), uint16_t(qosTkip7.size()), 171000u, rx_status::secUnknown, true, true);
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 2 &&
+           memcmp(host.rxEth[1].data() + 14, mdnsBody.data(), mdnsBody.size()) == 0);
+
+    // 4c. QoS+HTC (30-byte MAC hdr, TID=5) + maximum 1504-byte payload (1512 MSDU -> 1562-byte TKIP MPDU)!
+    std::vector<uint8_t> maxBody(1504);
+    for (size_t i = 0; i < maxBody.size(); ++i) maxBody[i] = uint8_t((i * 13 + 7) & 0xffu);
+    const auto maxPlain = makeMcastPlain(bcast, 0x0800, maxBody, true, 5, true);
+    const auto maxTkip8 = tkip_ref::sealFrame(gtk1, maxPlain, 30, 8, 1);
+    assert(maxTkip8.size() == 1562u);
+    pci.injectAirFrame(36, maxTkip8.data(), uint16_t(maxTkip8.size()), 172000u, rx_status::secNone, true, true);
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 3 && host.rxEth[2].size() == 14 + maxBody.size() &&
+           memcmp(host.rxEth[2].data() + 14, maxBody.data(), maxBody.size()) == 0);
+
+    // 5. Negative security checks: every single invalid/replayed/tampered TKIP frame MUST be dropped!
+    // 5a. tsc == 0, tsc == 5 (<= floor), replayed tsc == 6.
+    for (uint64_t badTsc : {uint64_t(0), uint64_t(5), uint64_t(6)}) {
+        const auto bad = tkip_ref::sealFrame(gtk1, arpPlain, 24, badTsc, 1);
+        pci.injectAirFrame(36, bad.data(), uint16_t(bad.size()), 173000u, rx_status::secNone);
+    }
+    // 5b. Flipped ciphertext byte (fails CRC-32 ICV).
+    {
+        auto badIcv = tkip_ref::sealFrame(gtk1, arpPlain, 24, 20, 1);
+        badIcv[40] ^= 0x80u;
+        pci.injectAirFrame(36, badIcv.data(), uint16_t(badIcv.size()), 173100u, rx_status::secNone);
+    }
+    // 5c. Valid CRC-32 ICV over corrupted Michael MIC -> MUST fail Michael MIC AND wipe output buffer!
+    {
+        const auto badMic = tkip_ref::sealFrame(gtk1, arpPlain, 24, 21, 1, true, false);
+        pci.injectAirFrame(36, badMic.data(), uint16_t(badMic.size()), 173200u, rx_status::secNone);
+        uint8_t probeOut[256];
+        memset(probeOut, 0xaa, sizeof(probeOut));
+        Security dummySec{};
+        assert(auth.openGroup(badMic.data(), unsigned(badMic.size()), probeOut, sizeof(probeOut), dummySec) == 0);
+        for (size_t i = 24; i < arpPlain.size(); ++i) {
+            assert(probeOut[i] == 0 && "Failed TKIP Michael MIC must wipe decrypted plaintext buffer");
+        }
+    }
+    // 5d. Wrong MIC key offset (gtk[24..32] instead of gtk[16..24]) -> MUST fail!
+    {
+        const auto wrongKey = tkip_ref::sealFrame(gtk1, arpPlain, 24, 22, 1, false, true);
+        pci.injectAirFrame(36, wrongKey.data(), uint16_t(wrongKey.size()), 173300u, rx_status::secNone);
+    }
+    // 5e. Tampered QoS priority/TID (ICV still valid, Michael MIC fails!).
+    {
+        auto badTid = tkip_ref::sealFrame(gtk1, qosPlain, 26, 23, 1);
+        badTid[24] ^= 0x01u;
+        pci.injectAirFrame(36, badTid.data(), uint16_t(badTid.size()), 173400u, rx_status::secNone);
+    }
+    // 5f. Missing ExtIV bit and wrong GTK slot (slot 2 while slot 1 is active).
+    {
+        auto noExtIv = tkip_ref::sealFrame(gtk1, arpPlain, 24, 24, 1);
+        noExtIv[27] &= uint8_t(~0x20u);
+        pci.injectAirFrame(36, noExtIv.data(), uint16_t(noExtIv.size()), 173500u, rx_status::secNone);
+
+        const auto wrongSlot = tkip_ref::sealFrame(gtk1, arpPlain, 24, 25, 2);
+        pci.injectAirFrame(36, wrongSlot.data(), uint16_t(wrongSlot.size()), 173600u, rx_status::secNone);
+    }
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 3 && "All invalid/replayed/tampered TKIP frames must be dropped");
+
+    // 6. Group Key Handshake Rekey #1 (key_length=0, slot 2, floor=10) & Rekey #2 (key_length=32, slot 1, floor=0).
+    uint64_t apUcastPn = 100;
+    auto runRekey = [&](uint8_t nextSlot, const uint8_t nextGtk[32], uint8_t keyLenField,
+                        uint64_t floor, uint8_t replayCtr) {
+        std::vector<uint8_t> kd;
+        const uint8_t kde[8] = {221, 38, 0, 15, 172, 1, nextSlot, 0};
+        kd.insert(kd.end(), kde, kde + 8);
+        kd.insert(kd.end(), nextGtk, nextGtk + 32);
+        const auto wrapped = tkip_ref::aesWrap128(ptk + 16, kd.data(), kd.size());
+        std::vector<uint8_t> g1(99 + wrapped.size(), 0);
+        g1[0] = 2; g1[1] = 3;
+        const uint16_t gl = uint16_t(g1.size() - 4);
+        g1[2] = uint8_t(gl >> 8); g1[3] = uint8_t(gl & 0xff);
+        g1[4] = 2; g1[5] = 0x13; g1[6] = 0x82; // RENEW
+        g1[8] = keyLenField;
+        g1[16] = replayCtr;
+        g1[65] = uint8_t(floor & 0xffu);
+        g1[97] = uint8_t(wrapped.size() >> 8); g1[98] = uint8_t(wrapped.size() & 0xff);
+        memcpy(g1.data() + 99, wrapped.data(), wrapped.size());
+        uint8_t g1Mic[16]{};
+        assert(wa_mic(ptk, g1.data(), g1.size(), g1Mic) == 0);
+        memcpy(g1.data() + 81, g1Mic, 16);
+
+        const size_t txBefore = pci.txFrames.size();
+        injectApEapol(g1, true, apUcastPn++, 180000u + replayCtr * 1000u);
+        for (int i = 0; i < 8 && pci.txFrames.size() == txBefore; ++i) {
+            now += 5000;
+            assert(machine.session.update(now));
+        }
+        now += 5000;
+        assert(machine.session.update(now));
+        const auto g2 = findLastEapolTx();
+        assert(g2.size() == 99);
+        uint8_t g2Mic[16]{};
+        assert(wa_mic(ptk, g2.data(), g2.size(), g2Mic) == 0);
+        assert(memcmp(g2Mic, g2.data() + 81, 16) == 0 && "Group rekey G2 MIC mismatch");
+        assert(pci.secKeys.size() == 1 && "TKIP GTK rekey must never send SEC_KEY_CMD to BE200 FW");
+    };
+
+    uint8_t gtk2[32];
+    for (int i = 0; i < 32; ++i) gtk2[i] = uint8_t(0x61 + i);
+    runRekey(2, gtk2, 0, 10, 3);
+    // Old slot 1 must be rejected even with high TSC; new slot 2 rejects tsc=10 (<= floor) and accepts tsc=11!
+    const auto oldSlotHigh = tkip_ref::sealFrame(gtk1, arpPlain, 24, 999, 1);
+    const auto newFloor = tkip_ref::sealFrame(gtk2, arpPlain, 24, 10, 2);
+    const auto newGood = tkip_ref::sealFrame(gtk2, arpPlain, 24, 11, 2);
+    pci.injectAirFrame(36, oldSlotHigh.data(), uint16_t(oldSlotHigh.size()), 185000u, rx_status::secNone);
+    pci.injectAirFrame(36, newFloor.data(), uint16_t(newFloor.size()), 185100u, rx_status::secNone);
+    pci.injectAirFrame(36, newGood.data(), uint16_t(newGood.size()), 185200u, rx_status::secNone);
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 4);
+
+    // Rekey #2 with key_length=32 (commercial router style) switching back to slot 1.
+    uint8_t gtk3[32];
+    for (int i = 0; i < 32; ++i) gtk3[i] = uint8_t(0x91 + i);
+    runRekey(1, gtk3, 32, 0, 4);
+    const auto oldSlot2 = tkip_ref::sealFrame(gtk2, arpPlain, 24, 50, 2);
+    const auto freshSlot1 = tkip_ref::sealFrame(gtk3, arpPlain, 24, 1, 1);
+    pci.injectAirFrame(36, oldSlot2.data(), uint16_t(oldSlot2.size()), 186000u, rx_status::secNone);
+    pci.injectAirFrame(36, freshSlot1.data(), uint16_t(freshSlot1.size()), 186100u, rx_status::secNone);
+    now += 5000;
+    assert(machine.session.update(now));
+    assert(host.rxEth.size() == 5);
+
+    // 7. Reject 24-byte CCMP GTK KDE sent in RENEW on a TKIP-group AP -> KeyFailure teardown!
+    {
+        std::vector<uint8_t> badKd = {221, 22, 0, 15, 172, 1, 2, 0};
+        for (int i = 0; i < 16; ++i) badKd.push_back(uint8_t(0xc1 + i));
+        const auto wrappedBad = tkip_ref::aesWrap128(ptk + 16, badKd.data(), badKd.size());
+        std::vector<uint8_t> badG1(99 + wrappedBad.size(), 0);
+        badG1[0] = 2; badG1[1] = 3;
+        const uint16_t gl = uint16_t(badG1.size() - 4);
+        badG1[2] = uint8_t(gl >> 8); badG1[3] = uint8_t(gl & 0xff);
+        badG1[4] = 2; badG1[5] = 0x13; badG1[6] = 0x82;
+        badG1[16] = 5;
+        badG1[97] = uint8_t(wrappedBad.size() >> 8); badG1[98] = uint8_t(wrappedBad.size() & 0xff);
+        memcpy(badG1.data() + 99, wrappedBad.data(), wrappedBad.size());
+        uint8_t badMic[16]{};
+        assert(wa_mic(ptk, badG1.data(), badG1.size(), badMic) == 0);
+        memcpy(badG1.data() + 81, badMic, 16);
+        injectApEapol(badG1, true, apUcastPn++, 187000u);
+        for (int i = 0; i < 10 && !machine.session.idle(); ++i) {
+            now += 5000;
+            assert(machine.session.update(now));
+        }
+        assert(host.endedFlag && machine.session.idle());
+    }
+
+    assert(machine.shutdown(Cause::Requested));
+    assert(dma.liveCount() == 0);
+}
+
 } // namespace
 
 int main() {
     testOpenStationLifecycle();
     testPersonalCcmpAndWmm();
+    testPersonalTkipGroupAndCryptoVectors();
     testFwAssertCapture();
+    testMccChubLarUpdate();
     testLinkedSlicedScanAndCancel();
     testInterruptModesMsixAndMsi();
     testStationBlockAckRxRingAndRates();
-    printf("BE200 end-to-end Open + WPA2-Personal CCMP + WMM + FW assert simulation PASSED\n");
+    printf("BE200 end-to-end Open + WPA2-Personal CCMP/TKIP-Group + WMM + FW assert simulation PASSED\n");
     return 0;
 }

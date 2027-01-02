@@ -8,10 +8,10 @@ enum class Output : uint8_t { Skip, Second, Fourth, Group, Failure };
 struct Answer {
     uint64_t floor;
     uint16_t length;
-    uint8_t pair, group, slot, protect, reserved[2];
-    uint8_t temporal[16], gtk[16], message[160];
+    uint8_t pair, group, slot, protect, tkipGroup, reserved;
+    uint8_t temporal[16], gtk[32], message[160];
 };
-static_assert(sizeof(Answer) == 208 && offsetof(Answer,message)==48);
+static_assert(sizeof(Answer) == 224 && offsetof(Answer,message)==64);
 struct Authenticator {
     virtual bool start(const Profile &, const uint8_t *, const Credential &, bool reuse=false) = 0;
     virtual Output respond(const uint8_t *, unsigned, bool, Answer &) = 0;

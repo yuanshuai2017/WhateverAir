@@ -40,9 +40,12 @@ struct FwErrorSnapshot {
     uint32_t umacErrId = 0;
     uint32_t umacBlink1 = 0;
     uint32_t umacBlink2 = 0;
+    uint32_t umacIlink2 = 0;
     uint32_t umacData1 = 0;
     uint32_t umacData2 = 0;
     uint32_t umacData3 = 0;
+    uint32_t umacCmdHeader = 0;
+    uint32_t umacNicIsrPref = 0;
     uint32_t lmacErrValid = 0;
     uint32_t lmacErrId = 0;
     uint32_t lmacHwStatus0 = 0;
@@ -61,10 +64,13 @@ enum class BootPhase : uint8_t {
     WaitInitComplete,
     WaitMccRsp,
     WaitTxAntRsp,
+    WaitBtCfgRsp,
     WaitSocCfgRsp,
     WaitScanCfgRsp,
     WaitPowerRsp,
     WaitMacOpenRsp,
+    WaitLinkOpenRsp,
+    WaitMacPowerRsp,
     Ready,
 };
 
@@ -140,6 +146,9 @@ class Machine final : private RadioBackend
     bool ready = false;
     bool faulted = false;
     const char *faultReason = nullptr;
+    bool pendingMccUpdate = false;
+    uint16_t pendingMcc = 0;
+    uint8_t pendingMccSource = 0;
     bool syncCmdWaiting = false;
     bool syncCmdDone = false;
     uint16_t syncCmdSeq = 0;
@@ -210,6 +219,9 @@ class Machine final : private RadioBackend
         if (rxRestocked && rxRing.hasPending()) {
             if (!rxBlocked) return 0;
             return polledUs < UINT64_MAX - 1000u ? polledUs + 1000u : UINT64_MAX;
+        }
+        if (ready && !faulted && pendingMccUpdate && !scanner.isRunning()) {
+            return 0;
         }
 #ifdef WA_AWDL
         if (directVisit.id && !visitRestored &&

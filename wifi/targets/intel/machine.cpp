@@ -126,6 +126,9 @@ bool Machine::start(const bz::BootImages &images, const PnvmChunks &pnvmData, ui
     syncCmdWaiting = false;
     syncCmdDone = false;
     faultReason = nullptr;
+    pendingMccUpdate = false;
+    pendingMcc = 0;
+    pendingMccSource = 0;
     rxBaMask = 0;
     __builtin_memset(rxBaBaid, 0, sizeof(rxBaBaid));
     __builtin_memset(rxBaNssn, 0, sizeof(rxBaNssn));
@@ -306,10 +309,13 @@ bool Machine::awaitingBootRsp() const {
         case BootPhase::WaitPhyCfgRsp:
         case BootPhase::WaitMccRsp:
         case BootPhase::WaitTxAntRsp:
+        case BootPhase::WaitBtCfgRsp:
         case BootPhase::WaitSocCfgRsp:
         case BootPhase::WaitScanCfgRsp:
         case BootPhase::WaitPowerRsp:
         case BootPhase::WaitMacOpenRsp:
+        case BootPhase::WaitLinkOpenRsp:
+        case BootPhase::WaitMacPowerRsp:
             return true;
         default:
             return false;
@@ -322,8 +328,8 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
     uint16_t seq = 0;
     bool ok = false;
 
-    // Verified against Linux mld/fw.c:295-318,443-565: submit each init/config command
-    // strictly sequentially after the previous command's response is acknowledged.
+    // Verified against Linux mld/fw.c:295-318,443-565 & mld/mac80211.c:681-725: submit each
+    // init/config/interface command strictly sequentially after the previous ACK.
     switch (nextPhase) {
         case BootPhase::WaitInitExtRsp: {
             bz::InitExtendedCfgCmd extCfg{1u << 2}; // BIT(IWL_INIT_PHY) per fw/api/alive.h:120
@@ -342,7 +348,7 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
         case BootPhase::WaitMccRsp: {
             bz::MccUpdateCmd mcc{};
             mcc.mcc = uint16_t((uint16_t('Z') << 8) | uint16_t('Z')); // 0x5a5a
-            mcc.sourceId = 0x10u; // MCC_SOURCE_GET_CURRENT
+            mcc.sourceId = bz::mcc_source::getCurrent;
             ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
                                 bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&mcc),
                                 sizeof(mcc), seq);
@@ -353,6 +359,15 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
             ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::txAntConfig,
                                 bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&ant),
                                 sizeof(ant), seq);
+            break;
+        }
+        case BootPhase::WaitBtCfgRsp: {
+            // Verified against Linux mld/fw.c:506 & mld/coex.c:13-22 (BT_CONFIG v6, 0x01/0x9b).
+            bz::BtCoexCmd bt{bz::bt_coex::modeNw,
+                             bz::bt_coex::mplutEnabled | bz::bt_coex::highBandRet};
+            ok = cmdRing.submit(pci, bz::mld_cmd::grpLegacy, bz::mld_cmd::btConfig,
+                                bz::mld_cmd::wireVersion, reinterpret_cast<const uint8_t *>(&bt),
+                                sizeof(bt), seq);
             break;
         }
         case BootPhase::WaitSocCfgRsp: {
@@ -382,6 +397,12 @@ bool Machine::submitBootStep(BootPhase nextPhase) {
         }
         case BootPhase::WaitMacOpenRsp:
             ok = mld.openStationMac(session.stationAddress(), seq);
+            break;
+        case BootPhase::WaitLinkOpenRsp:
+            ok = mld.openDefaultLink(seq);
+            break;
+        case BootPhase::WaitMacPowerRsp:
+            ok = mld.sendMacPower(seq);
             break;
         default:
             return false;
@@ -555,6 +576,9 @@ void Machine::handleRx(const bz::RxMessage &msg) {
                 if (!submitBootStep(BootPhase::WaitTxAntRsp)) faulted = true;
                 return;
             case BootPhase::WaitTxAntRsp:
+                if (!submitBootStep(BootPhase::WaitBtCfgRsp)) faulted = true;
+                return;
+            case BootPhase::WaitBtCfgRsp:
                 if (!submitBootStep(BootPhase::WaitSocCfgRsp)) faulted = true;
                 return;
             case BootPhase::WaitSocCfgRsp:
@@ -572,6 +596,12 @@ void Machine::handleRx(const bz::RxMessage &msg) {
                     faulted = true;
                     return;
                 }
+                if (!submitBootStep(BootPhase::WaitLinkOpenRsp)) faulted = true;
+                return;
+            case BootPhase::WaitLinkOpenRsp:
+                if (!submitBootStep(BootPhase::WaitMacPowerRsp)) faulted = true;
+                return;
+            case BootPhase::WaitMacPowerRsp:
                 bootPhase = BootPhase::Ready;
                 ready = true;
                 return;
@@ -660,6 +690,22 @@ void Machine::handleRx(const bz::RxMessage &msg) {
                     deliverSyntheticBar(tid, nssn);
                     break;
                 }
+            }
+        }
+        return;
+    }
+
+    if (msg.notification && msg.groupId == bz::mld_cmd::grpLegacy &&
+        msg.cmd == bz::mld_cmd::mccChubUpdateNotif) {
+        // Verified against Linux mld/mcc.c:259-289: latch FW LAR MCC update asynchronously
+        // (never send HCMD inside handleRx()); progress() enforces the associated-STA filter.
+        if (msg.payload && msg.payloadLen >= sizeof(bz::MccChubNotif)) {
+            bz::MccChubNotif notif{};
+            __builtin_memcpy(&notif, msg.payload, sizeof(notif));
+            if (notif.mcc != 0u) {
+                pendingMcc = notif.mcc;
+                pendingMccSource = notif.sourceId;
+                pendingMccUpdate = true;
             }
         }
         return;
@@ -778,6 +824,8 @@ void Machine::handleRx(const bz::RxMessage &msg) {
         rx.format = {fmtKind, isHt20, decoded.phyMode, decoded.widthMHz, decoded.streams};
         if (decoded.ccmpDecrypted) {
             rx.security = {decoded.ccmpPn, 1, decoded.ccmpKeyId, 1, 0, {}};
+        } else if (decoded.rawGroupCiphertext) {
+            rx.ciphertext = true;
         }
 #if defined(WA_AWDL) || defined(WA_EVENT_PROBE)
         rx.moment = decoded.moment;
@@ -825,7 +873,7 @@ bool Machine::prepare(Flow, const Profile &ap, ChannelSpec target) {
     }
 #endif
     if (!mld.prepare(ap, target) || !waitCmdAck(mld.lastCommandSeq())) {
-        if (!faulted && mld.hasLink()) {
+        if (!faulted && mld.hasActiveConnection()) {
             mld.clear();
             if (cmdRing.pending()) waitCmdAck(mld.lastCommandSeq());
         }
@@ -1018,18 +1066,29 @@ bool Machine::clear() {
 }
 
 bool Machine::changeAddress(const MacAddress &previous, const MacAddress &next) {
-    if (!ready || faulted || !empty() || scanner.isRunning() || mld.hasLink()) {
+    if (!ready || faulted || !empty() || scanner.isRunning() || mld.hasActiveConnection()) {
         return false;
     }
     if (!(mld.stationMac() == previous)) return false;
-    uint16_t rmSeq = 0;
-    uint16_t addSeq = 0;
-    if (!mld.removeStationMac(rmSeq) || !waitCmdAck(rmSeq)) {
+    uint16_t seq = 0;
+    if (mld.hasLink() && (!mld.removeDefaultLink(seq) || !waitCmdAck(seq))) {
+        markFault("addr-link-rm");
+        return false;
+    }
+    if (!mld.removeStationMac(seq) || !waitCmdAck(seq)) {
         markFault("addr-rm");
         return false;
     }
-    if (!mld.openStationMac(next, addSeq) || !waitCmdAck(addSeq)) {
+    if (!mld.openStationMac(next, seq) || !waitCmdAck(seq)) {
         markFault("addr-add");
+        return false;
+    }
+    if (!mld.openDefaultLink(seq) || !waitCmdAck(seq)) {
+        markFault("addr-link-add");
+        return false;
+    }
+    if (!mld.sendMacPower(seq) || !waitCmdAck(seq)) {
+        markFault("addr-pm");
         return false;
     }
     return true;
@@ -1039,18 +1098,22 @@ void Machine::captureFwError() {
     if (fwErrCaptured) return;
     fwErrCaptured = true;
 
-    // Verified against Linux fw/dump.c & fw/error-dump.h:
-    // UMAC table dwords: [0]=valid, [1]=error_id, [2]=blink1, [3]=blink2, [6..8]=data1..3.
+    // Verified against Linux fw/dump.c:72-113 (struct iwl_umac_error_event_table, 15 dwords):
+    // [0]=valid, [1]=error_id, [2]=blink1, [3]=blink2, [5]=ilink2, [6..8]=data1..3,
+    // [13]=cmd_header, [14]=nic_isr_pref.
     if (umacErrAddr) {
-        uint32_t u[9]{};
-        if (bz::readSram32(pci, umacErrAddr, u, 9)) {
+        uint32_t u[15]{};
+        if (bz::readSram32(pci, umacErrAddr, u, 15)) {
             fwErr.umacErrValid = u[0];
             fwErr.umacErrId = u[1];
             fwErr.umacBlink1 = u[2];
             fwErr.umacBlink2 = u[3];
+            fwErr.umacIlink2 = u[5];
             fwErr.umacData1 = u[6];
             fwErr.umacData2 = u[7];
             fwErr.umacData3 = u[8];
+            fwErr.umacCmdHeader = u[13];
+            fwErr.umacNicIsrPref = u[14];
         }
     }
 
@@ -1217,6 +1280,21 @@ bool Machine::poll(uint64_t now) {
 
 bool Machine::progress(uint64_t now) {
     if (faulted) return false;
+    if (ready && pendingMccUpdate && !syncCmdWaiting && !scanner.isRunning()) {
+        const uint16_t mcc = pendingMcc;
+        const uint8_t src = pendingMccSource;
+        pendingMccUpdate = false;
+        if (!(mld.isAssociated() && src == bz::mcc_source::wifi)) {
+            bz::MccUpdateCmd req{};
+            req.mcc = mcc;
+            req.sourceId = src;
+            uint32_t rspLen = 0;
+            if (!sendSyncCmd(bz::mld_cmd::grpLegacy, bz::mld_cmd::mccUpdate,
+                             &req, sizeof(req), nullptr, 0, rspLen) && faulted) {
+                return false;
+            }
+        }
+    }
 #ifdef WA_AWDL
     if (directVisit.id) return progressVisit(now);
 #else
@@ -1580,6 +1658,9 @@ bool Machine::shutdown(Cause reason) {
     fwConfigSent = false;
     bootPhase = BootPhase::Idle;
     bootCmdSeq = 0;
+    pendingMccUpdate = false;
+    pendingMcc = 0;
+    pendingMccSource = 0;
     syncCmdWaiting = false;
     rxBaMask = 0;
     __builtin_memset(rxBaBaid, 0, sizeof(rxBaBaid));

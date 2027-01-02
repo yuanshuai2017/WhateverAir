@@ -1,4 +1,5 @@
 """Compile the core as a standalone no_std library. Replay host events only through public interfaces."""
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 
 from tools.core.common import BUILD, require, run
@@ -19,11 +20,21 @@ def compile_runner(directory, name, flags=()):
 def check():
     directory = BUILD / "core"
     directory.mkdir(parents=True, exist_ok=True)
-    run(*RUST, "--test", "wifi/core/lib.rs", "-o", directory / "unit")
-    run(directory / "unit")
-    run(*RUST, "--test", "tests/wifi/contract/reorder.rs", "-o", directory / "reorder")
-    run(directory / "reorder")
-    run(compile_runner(directory, "replay", ["--test"]), "--test-threads=1")
+
+    def run_unit():
+        run(*RUST, "--test", "wifi/core/lib.rs", "-o", directory / "unit")
+        run(directory / "unit")
+
+    def run_reorder():
+        run(*RUST, "--test", "tests/wifi/contract/reorder.rs", "-o", directory / "reorder")
+        run(directory / "reorder")
+
+    def run_replay():
+        run(compile_runner(directory, "replay", ["--test"]), "--test-threads=1")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for fut in [pool.submit(fn) for fn in (run_unit, run_reorder, run_replay)]:
+            fut.result()
 
 
 def observe(fixture, runner):

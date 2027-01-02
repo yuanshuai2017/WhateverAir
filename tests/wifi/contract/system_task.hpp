@@ -215,7 +215,7 @@ struct SystemTask : Backend {
         assert(canPublish(this->description()));
         capabilityMessage(reply,this->description());
         memcpy(wcl.caps,reply.capabilities,sizeof wcl.caps);
-        assert(reply.version==1 && reply.capabilities[0]==0x08 &&
+        assert(reply.version==1 && reply.capabilities[0]==0x0a &&
                reply.capabilities[1]==0x40 && reply.capabilities[5]==0xc0 &&
                reply.capabilities[17]==(this->description().enabled.he ? 0x80 : 0));
         e.capabilitiesRead();

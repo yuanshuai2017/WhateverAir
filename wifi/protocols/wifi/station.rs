@@ -7,7 +7,7 @@ pub const OPEN: u8 = 1;
 pub const PERSONAL: u8 = 2;
 #[path = "association_ie.rs"]
 mod ie;
-use ie::CLIENT_RSN;
+use ie::{client_rsn, tkip_group};
 #[path = "rsn_ie.rs"]
 mod choice;
 use choice::{le, personal};
@@ -207,7 +207,8 @@ pub fn manage_wide(
                 append(out, &mut n, &[1, 8, 12, 18, 24, 36, 48, 72, 96, 108])?;
             }
             if ap.protection == PERSONAL {
-                append(out, &mut n, &CLIENT_RSN)?;
+                let rsn = ap.rsn.get(..usize::from(ap.rsn_bytes))?;
+                append(out, &mut n, client_rsn(tkip_group(rsn)))?;
             }
             let has_ht = ap.wmm != 0
                 && (ap.ht.mask != 0

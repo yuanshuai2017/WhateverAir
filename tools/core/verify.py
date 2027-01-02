@@ -1,7 +1,11 @@
 """Record each offline check separately. Never reuse a previous pass after failure or interruption."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import os
 import sys
+import threading
+import time
 
 from tools import vendors
 from tools.core.common import BUILD, ROOT, output, require, run
@@ -27,27 +31,75 @@ def save(path, report):
     temp.replace(path)
 
 
-def verify(commands, path=BUILD / "test.json"):
+def verify(commands, path=BUILD / "test.json", parallel_stages=()):
     report = {"result": "running", "stages": {}, "kernel_execution": "not_attempted",
               "hardware_execution": "not_attempted"}
+    lock = threading.Lock()
     save(path, report)
+    parallel_set = set(parallel_stages)
+    workers = max(1, os.cpu_count() or 1)
+    total = len(commands)
+    done_count = 0
+
+    def run_stage(stage, title, check):
+        nonlocal done_count
+        t0 = time.monotonic()
+        with lock:
+            entry = report["stages"][stage] = {"status": "running"}
+            print(f"[RUN]  {title}", flush=True)
+            save(path, report)
+        try:
+            summary = check()
+        except BaseException:
+            dt = time.monotonic() - t0
+            with lock:
+                entry["status"] = "failed"
+                done_count += 1
+                print(f"[{done_count}/{total}] FAIL ({dt:.1f}s) {title}", flush=True)
+                save(path, report)
+            raise
+        dt = time.monotonic() - t0
+        with lock:
+            entry["status"] = "passed"
+            if summary is not None:
+                entry["details"] = summary
+            done_count += 1
+            print(f"[{done_count}/{total}] PASS ({dt:.1f}s) {title}", flush=True)
+            save(path, report)
+
+    def run_wave(items, allow_parallel):
+        if not items:
+            return
+        if not allow_parallel or len(items) <= 1 or workers <= 1:
+            for stage, (title, check) in items:
+                run_stage(stage, title, check)
+            return
+        first_err = None
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+            futures = {pool.submit(run_stage, stage, title, check): stage
+                       for stage, (title, check) in items}
+            for fut in as_completed(futures):
+                exc = fut.exception()
+                if exc is not None and first_err is None:
+                    first_err = exc
+                    for pending in futures:
+                        pending.cancel()
+        if first_err is not None:
+            raise first_err
+
     try:
         report["inputs_sha256"] = fingerprint()
         report["tools"] = {"python": sys.version.split()[0], "rustc": output("rustc", "-V"),
                            "clang": output("xcrun", "clang", "--version").splitlines()[0],
                            "sdk": output("xcrun", "--show-sdk-version")}
-        for index, (stage, (title, check)) in enumerate(commands.items(), 1):
-            print(f"\n[{index}/{len(commands)}] {title}", flush=True)
-            entry = report["stages"][stage] = {"status": "running"}
-            save(path, report)
-            try:
-                summary = check()
-            except BaseException:
-                entry["status"] = "failed"
-                raise
-            entry["status"] = "passed"
-            if summary is not None:
-                entry["details"] = summary
+        shared = [(stage, step) for stage, step in commands.items() if "/" not in stage]
+        vendor_par = [(stage, step) for stage, step in commands.items()
+                      if "/" in stage and stage in parallel_set]
+        vendor_seq = [(stage, step) for stage, step in commands.items()
+                      if "/" in stage and stage not in parallel_set]
+        run_wave(shared, allow_parallel=True)
+        run_wave(vendor_par, allow_parallel=True)
+        run_wave(vendor_seq, allow_parallel=False)
         require(fingerprint() == report["inputs_sha256"], "Build inputs changed during verification. Run it again.")
         report["result"] = "offline_checks_passed"
     except BaseException:
@@ -86,4 +138,11 @@ def checks(vendor=vendors.DEFAULT):
 
 
 def test(vendor=vendors.DEFAULT):
-    verify(checks(vendor))
+    suites = {key: vendors.module(key, "checks") for key in vendors.selected(vendor)}
+    parallel_stages = [
+        f"{key}/{stage}"
+        for key, suite in suites.items()
+        if getattr(suite, "PARALLEL", False)
+        for stage in suite.checks()
+    ]
+    verify(checks(vendor), parallel_stages=parallel_stages)

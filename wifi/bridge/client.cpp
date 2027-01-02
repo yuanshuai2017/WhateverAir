@@ -418,7 +418,9 @@ bool Client::install(bool group) {
     const auto id = ++ids.install;
     const uint8_t slot = group ? answer.slot : 0;
     if (!control.apply(group ? Step::Group : Step::Pair,owner,id)) return false;
-    if (!radio.install(group,slot,group ? answer.gtk : answer.temporal) ||
+    // Keep vendor hardware key tables CCMP-only: TKIP group frames arrive undecrypted and open in software.
+    const bool hardware = !group || !answer.tkipGroup;
+    if ((hardware && !radio.install(group,slot,group ? answer.gtk : answer.temporal)) ||
         !wa_wifi_installed(&replay,group,slot,group ? answer.floor : 0)) {
         control.apply(Step::Rejected,owner,id);
         ++stats.keyErrors;

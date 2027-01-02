@@ -100,6 +100,12 @@ Runtime *Board::start(Radio &radio, Host &host, BlockAckPolicy owners, BlockAckP
         } else if (!m.fwConfigSentObserved()) {
             where = "fw-config";
             detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "failed" : "timeout");
+        } else if (m.bootStage() == BootPhase::WaitLinkOpenRsp) {
+            where = "mld";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "link-open-failed" : "link-open-timeout");
+        } else if (m.bootStage() == BootPhase::WaitMacPowerRsp) {
+            where = "mld";
+            detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "mac-power-failed" : "mac-power-timeout");
         } else {
             where = "mld";
             detail = fwAssert ? "fw-assert" : (m.isFaulted() ? "mac-open-failed" : "mac-open-timeout");
@@ -184,9 +190,12 @@ void Board::snapshot(const Machine &m) {
     s.umacErrId = efw.umacErrId;
     s.umacBlink1 = efw.umacBlink1;
     s.umacBlink2 = efw.umacBlink2;
+    s.umacIlink2 = efw.umacIlink2;
     s.umacData1 = efw.umacData1;
     s.umacData2 = efw.umacData2;
     s.umacData3 = efw.umacData3;
+    s.umacCmdHeader = efw.umacCmdHeader;
+    s.umacNicIsrPref = efw.umacNicIsrPref;
     s.lmacErrValid = efw.lmacErrValid;
     s.lmacErrId = efw.lmacErrId;
     s.lmacHwStatus0 = efw.lmacHwStatus0;

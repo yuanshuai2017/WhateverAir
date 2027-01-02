@@ -180,6 +180,8 @@ void testVirtualBssStaAndSinglePrimaryPeer() {
     memcpy(&mc, pci.cmds[0].body.data(), sizeof(mc));
     assert(mc.idAndColor == awdl_id::macId && mc.action == uint32_t(CtxtAction::Add) &&
            mc.macType == mac_type::bssSta && memcmp(mc.localMldAddr, awdlMac.bytes, 6) == 0 &&
+           mc.filterFlags == (mac_filter::acceptGrp | mac_filter::acceptBeacon) &&
+           mc.wifiGen.heSupport == 0 &&
            mc.client.isAssoc == 0 && mc.client.assocId == 0);
     // Duplicate enable refused.
     assert(awdl.setIdentity(awdlMac, true).state == Setting::Refused);

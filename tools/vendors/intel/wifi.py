@@ -42,7 +42,8 @@ BE200_FIELDS = (
     "version error hwRev hwRfId aliveIrq alive pnvmReady pnvmStatus initComplete ready faulted "
     "irqActive irqEdges cmdPending txPending rxReadIdx associated scanning awdlActive csrInt gpCntrl "
     "useMsix bootPhase lastRxCmd lastCmdStatus fhInt funcScratch skuId0 "
-    "umacErrValid umacErrId umacBlink1 umacBlink2 umacData1 umacData2 umacData3 "
+    "umacErrValid umacErrId umacBlink1 umacBlink2 umacIlink2 umacData1 umacData2 umacData3 "
+    "umacCmdHeader umacNicIsrPref "
     "lmacErrValid lmacErrId lmacHwStatus0 lmacBlink2 lmacData1 lmacData2 generation"
 ).split()
 
@@ -54,9 +55,10 @@ def radio_fields():
         "error hwRev hwRfId skuId0 useMsix bootPhase aliveIrq alive pnvmReady pnvmStatus initComplete "
         "ready faulted irqActive irqEdges cmdPending txPending rxReadIdx associated scanning "
         "lastRxCmd lastCmdStatus csrInt fhInt gpCntrl funcScratch "
-        "umacErrValid umacErrId umacBlink1 umacBlink2 umacData1 umacData2 umacData3 "
+        "umacErrValid umacErrId umacBlink1 umacBlink2 umacIlink2 umacData1 umacData2 umacData3 "
+        "umacCmdHeader umacNicIsrPref "
         "lmacErrValid lmacErrId lmacHwStatus0 lmacBlink2 lmacData1 lmacData2",
-        4,
+        5,
     )
 
 

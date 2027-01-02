@@ -82,10 +82,37 @@ int main() {
     low[44]=0xff;
     assert(wa_wifi_profile(low.data(),low.size(),6,-49,&p) && p.protection==Protection::Other);
     auto secure = beacon(161,true);
-    for (auto pair : {std::pair{3,2}, {7,2}, {13,2}, {19,8}, {20,64}}) {
+    for (auto pair : {std::pair{3,2}, {7,1}, {7,5}, {7,8}, {13,2}, {19,8}, {20,64}}) {
         auto bad = secure;
         bad[plain.size()+pair.first] = pair.second;
         assert(profile(bad) && p.protection == Protection::Other);
+    }
+    // WPA2-Personal mixed-mode APs with Pairwise CCMP-128 + Group TKIP (including WPA1 IE +
+    // Pairwise [TKIP, CCMP] list) must be accepted and echoed with Group TKIP in AssocReq.
+    {
+        auto tkipGroup = secure;
+        tkipGroup[plain.size()+7] = 2; // Group cipher = TKIP (00:0f:ac:02)
+        assert(profile(tkipGroup) && p.protection == Protection::Personal && !p.transition);
+        uint8_t expectedRsn[sizeof rsn];
+        memcpy(expectedRsn, rsn, sizeof rsn);
+        expectedRsn[7] = 2;
+        const auto tkipSize = wa_wifi_manage_wide(&p,local,Action::Associate,17,&fullPhy,20,1,false,false,out,sizeof out);
+        assert(tkipSize && !memcmp(out+tkipSize-sizeof expectedRsn,expectedRsn,sizeof expectedRsn));
+
+        // Mixed WPA1+WPA2 beacon: Pairwise [TKIP, CCMP] + Group TKIP + trailing WPA1 vendor IE.
+        auto wpaMixed = tkipGroup;
+        wpaMixed[plain.size()+1] += 4;
+        wpaMixed[plain.size()+8] = 2;
+        wpaMixed.insert(wpaMixed.begin()+plain.size()+10, {0,15,172,2});
+        const uint8_t wpa1Ie[] = {221,22,0,80,242,1,1,0,0,80,242,2,1,0,0,80,242,2,1,0,0,80,242,2};
+        wpaMixed.insert(wpaMixed.end(), wpa1Ie, wpa1Ie+sizeof wpa1Ie);
+        assert(profile(wpaMixed) && p.protection == Protection::Personal && !p.transition);
+
+        // Pure WPA1-only beacon (Privacy=1 + WPA1 vendor IE, no RSN IE) must stay rejected.
+        auto wpa1Only = plain;
+        wpa1Only[34] |= 16;
+        wpa1Only.insert(wpa1Only.end(), wpa1Ie, wpa1Ie+sizeof wpa1Ie);
+        assert(profile(wpa1Only) && p.protection == Protection::Other);
     }
     auto mixed = secure;
     mixed[plain.size()+1] += 4;

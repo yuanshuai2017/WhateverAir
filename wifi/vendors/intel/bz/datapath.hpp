@@ -47,6 +47,7 @@ constexpr uint32_t replayError = 1u << 7;
 constexpr uint32_t secMask = 0x7u << 8;
 constexpr uint32_t secNone = 0x0u << 8;
 constexpr uint32_t secCcm = 0x2u << 8;
+constexpr uint32_t secUnknown = secMask;
 constexpr uint32_t decrypted = 1u << 11;
 constexpr uint32_t duplicate = 1u << 22;
 constexpr uint32_t staIdMask = 0x1f000000u;
@@ -271,6 +272,7 @@ struct DecodedRxMpdu {
     uint16_t reorderSn = 0;
     uint16_t reorderNssn = 0;
     bool ccmpDecrypted = false;
+    bool rawGroupCiphertext = false;
     bool cipherRejected = false;
     bool duplicate = false;
     bool reorderOldSn = false;

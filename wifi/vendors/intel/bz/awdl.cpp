@@ -36,11 +36,12 @@ bool AwdlController::sendMac(CtxtAction action, uint16_t &seq) {
     req.idAndColor = awdl_id::macId;
     req.action = uint32_t(action);
     if (action != CtxtAction::Remove) {
+        // Verified against Linux mld/iface.c:232-275,354-362: unassociated BSS_STA MACs set
+        // only ACCEPT_GRP | ACCEPT_BEACON and leave wifiGen.heSupport = 0.
         req.macType = mac_type::bssSta;
         __builtin_memcpy(req.localMldAddr, localMac.bytes, 6);
-        req.filterFlags = mac_filter::acceptControlAndMgmt | mac_filter::acceptGrp |
-                          mac_filter::acceptBeacon | mac_filter::acceptBcastProbeResp;
-        req.wifiGen.heSupport = 1;
+        req.filterFlags = mac_filter::acceptGrp | mac_filter::acceptBeacon;
+        req.wifiGen.heSupport = 0;
     }
     return cmd.submit(pci, mld_cmd::grpMacConf, mld_cmd::macConfig, mld_cmd::wireVersion,
                       reinterpret_cast<const uint8_t *>(&req), sizeof(req), seq);

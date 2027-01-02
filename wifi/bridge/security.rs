@@ -5,11 +5,12 @@
 
 #[path = "../protocols/wifi/association_ie.rs"]
 mod ie;
-use ie::CLIENT_RSN;
 #[path = "../protocols/wifi/ccmp.rs"]
 mod ccmp;
 #[path = "../protocols/wifi/rsn.rs"]
 mod rsn;
+#[path = "../protocols/wifi/tkip.rs"]
+mod tkip;
 use core::{mem, slice};
 use rsn::{Exchange, FAILURE};
 
@@ -21,14 +22,15 @@ pub struct Answer {
     group: u8,
     slot: u8,
     protect: u8,
-    reserved: [u8; 2],
+    tkip_group: u8,
+    reserved: u8,
     temporal: [u8; 16],
-    gtk: [u8; 16],
+    gtk: [u8; 32],
     message: [u8; 160],
 }
 const _: () = {
     assert!(mem::size_of::<Exchange>() <= 2048 && mem::align_of::<Exchange>() <= 8);
-    assert!(mem::size_of::<Answer>() == 208);
+    assert!(mem::size_of::<Answer>() == 224 && mem::offset_of!(Answer, message) == 64);
 };
 
 mod crypto {
@@ -99,6 +101,9 @@ mod crypto {
     }
     pub fn equal<const N: usize>(left: &[u8; N], right: &[u8; N]) -> bool {
         unsafe { wa_equal(left.as_ptr(), right.as_ptr(), N) == 1 }
+    }
+    pub fn equal_slice(left: &[u8], right: &[u8]) -> bool {
+        left.len() == right.len() && unsafe { wa_equal(left.as_ptr(), right.as_ptr(), left.len()) == 1 }
     }
     pub fn ptk(key: &[u8; 32], ctx: &[u8; 76], out: &mut [u8; 48]) -> bool {
         unsafe { wa_ptk(key.as_ptr(), ctx.as_ptr(), out.as_mut_ptr()) == 0 }
@@ -197,12 +202,17 @@ pub unsafe extern "C" fn wa_rsn_group(
     number: &mut u64,
     index: &mut u8,
 ) -> usize {
-    if p.is_null() || dst.is_null() || !(48..=1558).contains(&n) || cap > 4096 {
+    if p.is_null() || dst.is_null() || !(48..=1562).contains(&n) || cap > 4096 {
         return 0;
     }
     let frame = unsafe { slice::from_raw_parts(p, n) };
     let out = unsafe { slice::from_raw_parts_mut(dst, cap) };
-    let Some((size, pn, slot)) = ccmp::open(s, frame, out) else {
+    let opened = if s.tkip_group() {
+        tkip::open(s, frame, out)
+    } else {
+        ccmp::open(s, frame, out)
+    };
+    let Some((size, pn, slot)) = opened else {
         return 0;
     };
     *number = pn;

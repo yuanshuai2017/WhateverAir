@@ -164,7 +164,25 @@ bool decodeRxMpdu(const uint8_t *payload, uint32_t payloadLen, uint64_t nowUs,
         } else {
             out.cipherRejected = true;
         }
-    } else if (secType != rx_status::secNone) {
+    } else if (secType == rx_status::secNone || secType == rx_status::secUnknown) {
+        const bool protectedFrame = out.frameLen >= 24u && (out.frame[1] & 0x40u) != 0u;
+        if (protectedFrame) {
+            // Verified against Linux mld/rx.c:2595-2633: undecrypted protected multicast/broadcast
+            // Data frames (e.g. TKIP GTK with no HW key installed) arrive with SEC_NONE or
+            // SEC_UNKNOWN and crypt_len == 0; route them to shared software group decryption.
+            const bool validRawGroup =
+                out.macHdrLen >= 24u && out.frameLen >= 48u &&
+                (out.frame[0] == 0x08u || out.frame[0] == 0x88u) &&
+                (out.frame[1] & 0x47u) == 0x42u &&
+                (out.frame[4] & 0x01u) != 0u &&
+                (out.frame[22] & 0x0fu) == 0u;
+            if (validRawGroup) {
+                out.rawGroupCiphertext = true;
+            } else {
+                out.cipherRejected = true;
+            }
+        }
+    } else {
         out.cipherRejected = true;
     }
 

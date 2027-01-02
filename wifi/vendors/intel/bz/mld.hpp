@@ -21,7 +21,10 @@ constexpr uint8_t initCompleteNotif = 0x04;  // grpLegacy notification
 constexpr uint8_t phyConfig = 0x6a;          // grpLegacy, PHY_CONFIGURATION_CMD (v3, 28 B)
 constexpr uint8_t powerTable = 0x77;         // grpLegacy, POWER_TABLE_CMD (4 B, CAM mode)
 constexpr uint8_t txAntConfig = 0x98;        // grpLegacy, TX_ANT_CONFIGURATION_CMD (4 B)
+constexpr uint8_t btConfig = 0x9b;           // grpLegacy, BT_CONFIG (v6, 8 B)
+constexpr uint8_t macPmPowerTable = 0xa9;    // grpLegacy, MAC_PM_POWER_TABLE (v3, 20 B)
 constexpr uint8_t mccUpdate = 0xc8;          // grpLegacy, MCC_UPDATE_CMD (28 B)
+constexpr uint8_t mccChubUpdateNotif = 0xc9; // grpLegacy notification, MCC_CHUB_UPDATE_CMD (v2, 4 B)
 
 constexpr uint8_t socConfig = 0x01;          // grpSystem, SOC_CONFIGURATION_CMD (8 B)
 constexpr uint8_t initExtendedCfg = 0x03;    // grpSystem, INIT_EXTENDED_CFG_CMD (4 B)
@@ -91,6 +94,19 @@ constexpr uint32_t acceptGrp = 1u << 2;
 constexpr uint32_t acceptBeacon = 1u << 3;
 constexpr uint32_t acceptBcastProbeResp = 1u << 4;
 } // namespace mac_filter
+
+// Verified against Linux fw/api/coex.h:26-49 (BT_COEX_CMD_API_S_VER_6).
+namespace bt_coex {
+constexpr uint32_t modeNw = 1u;            // BT_COEX_NW
+constexpr uint32_t mplutEnabled = 1u << 0; // BT_COEX_MPLUT_ENABLED
+constexpr uint32_t highBandRet = 1u << 4;  // BT_COEX_HIGH_BAND_RET
+} // namespace bt_coex
+
+// Verified against Linux fw/api/nvm-reg.h:454-467 (enum iwl_mcc_source).
+namespace mcc_source {
+constexpr uint8_t wifi = 5u;          // MCC_SOURCE_WIFI
+constexpr uint8_t getCurrent = 0x10u; // MCC_SOURCE_GET_CURRENT
+} // namespace mcc_source
 
 // Verified against Linux fw/api/mac.h:142-149 (enum iwl_mac_data_policy).
 namespace mac_data_policy {
@@ -494,10 +510,25 @@ struct __attribute__((packed)) MccUpdateCmd {
 };
 static_assert(sizeof(MccUpdateCmd) == 28);
 
+// Verified against Linux fw/api/nvm-reg.h:435-441 (LAR_MCC_NOTIFY_S_VER_2).
+struct __attribute__((packed)) MccChubNotif {
+    uint16_t mcc;
+    uint8_t sourceId;
+    uint8_t reserved;
+};
+static_assert(sizeof(MccChubNotif) == 4);
+
 struct __attribute__((packed)) TxAntCfgCmd {
     uint32_t valid;
 };
 static_assert(sizeof(TxAntCfgCmd) == 4);
+
+// Verified against Linux fw/api/coex.h:47-50 (BT_COEX_CMD_API_S_VER_6).
+struct __attribute__((packed)) BtCoexCmd {
+    uint32_t mode;
+    uint32_t enabledModules;
+};
+static_assert(sizeof(BtCoexCmd) == 8);
 
 struct __attribute__((packed)) SocConfigCmd {
     uint32_t flags;
@@ -518,6 +549,20 @@ struct __attribute__((packed)) DevicePowerCmd {
     uint16_t reserved;
 };
 static_assert(sizeof(DevicePowerCmd) == 4);
+
+// Verified against Linux fw/api/power.h:269-282 (CLIENT_PM_POWER_TABLE_S_VER_3).
+struct __attribute__((packed)) MacPowerCmd {
+    uint32_t idAndColor;
+    uint16_t flags;
+    uint16_t keepAliveSeconds;
+    uint32_t rxDataTimeout;
+    uint32_t txDataTimeout;
+    uint8_t lprxRssiThreshold;
+    uint8_t skipDtimPeriods;
+    uint8_t qndpTid;
+    uint8_t uapsdAcFlags;
+};
+static_assert(sizeof(MacPowerCmd) == 20);
 
 struct __attribute__((packed)) ScdQueueCfgCmd {
     uint32_t operation;
@@ -625,6 +670,7 @@ class MldController {
     bool macInstalled = false;
     bool phyInstalled = false;
     bool linkInstalled = false;
+    bool linkActive = false;
     bool staInstalled = false;
     bool associated = false;
     bool ptkInstalled = false;
@@ -645,13 +691,19 @@ public:
 
     // Install persistent STA MAC 0 once at boot (kept alive across roams per Linux iwlmld).
     bool openStationMac(const MacAddress &mac, uint16_t &outSeq);
-    // Remove idle STA MAC 0 (disconnected only) so caller can synchronize before re-adding.
+    // Install persistent default inactive LINK 0 (phy_id=0xffffffff, Linux mld/mac80211.c:707).
+    bool openDefaultLink(uint16_t &outSeq);
+    // Send MAC_PM_POWER_TABLE v3 for MAC 0 (Linux mld/mac80211.c:722,1456).
+    bool sendMacPower(uint16_t &outSeq);
+    // Remove idle default LINK 0 before removing MAC 0 (disconnected only).
+    bool removeDefaultLink(uint16_t &outSeq);
+    // Remove idle STA MAC 0 (disconnected only, after removing default LINK 0).
     bool removeStationMac(uint16_t &outSeq);
     // Rotate MAC 0 (only when disconnected, e.g. Private Wi-Fi Address change).
     bool changeStationMac(const MacAddress &next, uint16_t &removeSeq, uint16_t &addSeq);
-    // Prepare PHY 0 + LINK 0 + AP STA 0 + initial TLC + session protection for target channel.
+    // Prepare PHY 0 + bind/activate existing LINK 0 + AP STA 0 + initial TLC + session protection.
     bool prepare(const Profile &ap, ChannelSpec target);
-    // Upgrade LINK 0 / PHY 0 / MAC 0 / STA 0 / TLC and cancel session protection after assoc.
+    // Upgrade LINK 0 / PHY 0 / MAC 0 / STA 0 / TLC / MAC power and cancel session protection after assoc.
     bool bind(uint16_t aid, const Wmm &wmm, const LinkPhy &phy);
     // Update active LINK 0 EDCA/WMM contention parameters after beacon WMM changes.
     bool updateContention(const Wmm &wmm);
@@ -662,13 +714,14 @@ public:
     // Disassociate MAC 0 (cancel session protection, remove keys, MAC_CONFIG is_assoc=0)
     // BEFORE flushing/removing TXQs and STA 0 (Linux IEEE80211_VIF_REMOVE_AP_AFTER_DISASSOC).
     bool disassociate(bool *submitted = nullptr);
-    // Disconnect from AP: ensure disassociated, tear down STA 0, LINK 0, PHY 0, keep MAC 0.
+    // Disconnect from AP: ensure disassociated, tear down STA 0, LINK 0, PHY 0, re-add default LINK 0.
     bool clear(bool *submitted = nullptr);
-    // Shutdown: disconnect if needed and remove MAC 0.
+    // Shutdown: disconnect if needed, remove default LINK 0, then remove MAC 0.
     bool closeStationMac(bool *submitted = nullptr);
 
     bool hasMac() const { return macInstalled; }
     bool hasLink() const { return linkInstalled; }
+    bool hasActiveConnection() const { return phyInstalled || linkActive || staInstalled; }
     bool hasSta() const { return staInstalled; }
     bool isAssociated() const { return associated; }
     bool hasSessionProtection() const { return sessionProtActive; }
